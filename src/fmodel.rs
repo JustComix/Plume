@@ -108,7 +108,8 @@ pub fn clean(typed: &str) -> String {
         }
     }
     out += rest;
-    if out.len() == 2 && out.ends_with(':') { out.push('\\') }
+    // "C:name" without the backslash. Windows would look in some other folder for it.
+    if out.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic()) && out.as_bytes().get(1) == Some(&b':') && out.as_bytes().get(2) != Some(&b'\\') { out.insert(2, '\\') }
     if out.len() > 3 && !out.starts_with("\\\\?") { while out.ends_with('\\') && out.len() > 3 { out.pop(); } }
     if out.eq_ignore_ascii_case("home") { out.clear() }
     out
@@ -428,6 +429,7 @@ mod tests {
         assert_eq!(crumbs("C:\\Users\\Me").iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["Home", "C:", "Users", "Me"]);
         assert_eq!(clean(" \"C:/Users/\" "), "C:\\Users");
         assert_eq!(clean("d:"), "d:\\");
+        assert_eq!((clean("C:foo").as_str(), clean("C:żfoo").as_str(), clean("ż:foo").as_str()), ("C:\\foo", "C:\\żfoo", "ż:foo"));
         assert_eq!(clean("100% real"), "100% real");
         assert!(within("C:\\a\\b", "c:\\A") && within("C:\\a", "C:\\a\\") && !within("C:\\ab", "C:\\a") && within("C:\\x", "C:\\"));
     }

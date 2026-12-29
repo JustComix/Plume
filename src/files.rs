@@ -2,7 +2,7 @@
 use crate::anim::approach;
 use crate::canvas::*;
 use crate::fmodel::*;
-use crate::fshell::{self, clip, Clip, DropHost, IconCache, IconKey, Icons, Job, Msg, Port, Undo, Watch, WORKING};
+use crate::fshell::{self, DropHost, IconCache, IconKey, Icons, Job, Msg, Port, Undo, Watch, WORKING};
 use crate::menus::{self, bold, font, item, sep, Cmd, Menu};
 use crate::settings::{Cfg, K};
 use crate::win::*;
@@ -262,7 +262,6 @@ pub fn run_files() {
     }
     with(|a| a.blit());
     run(&mut Shim);
-    fshell::clip_keep();
 }
 fn folder_icon(size: i32) -> HICON {
     unsafe {
@@ -293,6 +292,8 @@ struct Host;
 impl DropHost for Host {
     fn over(&self, at: Option<(i32, i32)>, files: &[String], keys: u32) -> Option<(String, u32)> { let r = with(|a| a.drag_over(at, files, keys)).flatten(); let n = NESTED.replace(true); catch_up(); NESTED.set(n); r }
     fn dropped(&self, files: Vec<String>, to: String, effect: u32) -> Option<Arc<AtomicBool>> { with(|a| a.job(if effect == fshell::MOVE { Job::Move(files, to) } else { Job::Copy(files, to) })) }
+    fn wait(&self, done: &AtomicBool) { let n = NESTED.replace(true); fshell::pump(|| done.load(SeqCst)); NESTED.set(n) }
+    fn say(&self, s: String) { with(|a| a.say(s)); }
 }
 
 fn key(vk: u16) -> bool { unsafe { GetKeyState(vk as i32) < 0 } }
@@ -456,14 +457,39 @@ impl Files {
                 self.refresh();
                 let undid = o.undid;
                 if let Some(u) = o.undo {
-                    if o.err.is_none() && !matches!(u.job, Job::Rename(..)) { self.note = Some((match u.what.strip_prefix("deleting ") { Some(n) => format!("Moved {n} to the Recycle Bin."), None => format!("Finished {}.", u.what) }, Instant::now(), true)) }
+                    if o.err.is_none() && !undid && !matches!(u.job, Job::Rename(..)) { self.note = Some((match u.what.strip_prefix("deleting ") {
+                        _ if u.left > 0 => format!("Finished. Undo covers {}. The rest replaced or joined something.", u.what),
+                        Some(n) => format!("Moved {n} to the Recycle Bin."), None => format!("Finished {}.", u.what) }, Instant::now(), true)) }
                     self.undo.push(u);
                     if self.undo.len() > 30 { self.undo.remove(0); }
                 }
-                if let Some(e) = o.err { self.say(e) } else if undid { self.say("Undone.".into()) }
+                if let Some(e) = o.err { self.say(e) }
+                else if undid { self.say(if o.stopped { "Stopped. Undo again for the rest.".into() } else if o.left > 0 { format!("Undone, except for {} that replaced or joined something.", if o.left == 1 { "1 item".into() } else { format!("{} items", o.left) }) } else { "Undone.".into() }) }
             }
             Msg::Go { path, tab } => if tab { self.add_tab(&path) } else { self.go(&path) },
-            Msg::Verb(v) => match v.as_str() { "rename" => self.act(Do::Rename), "delete" => self.act(Do::Recycle), "cut" => self.act(Do::Cut), "copy" => self.act(Do::Copy), _ => self.act(Do::Paste) },
+            // The selection may have changed since that menu opened, so only what came with the message counts.
+            Msg::Verb { verb, dir, paths, fixed } => match verb.as_str() {
+                "paste" if !dir.is_empty() => fshell::paste(self.port.clone(), dir),
+                _ if paths.is_empty() => {}
+                _ if fixed => self.say("Drives and these folders stay where they are.".into()),
+                "delete" => { self.job(Job::Recycle(paths)); }
+                "cut" | "copy" => self.copy_out(&paths, verb == "cut"),
+                "rename" => if !self.rename(&paths[0]) { self.say("That item is not on screen any more.".into()) },
+                _ => {}
+            },
+            Msg::Made { dir, folder, name } => match name {
+                Err(e) => self.say(e),
+                Ok(n) => if same(&self.here().v.path, &dir) && !self.here().v.deep && self.edit.is_none() {
+                    let i = self.tabs[self.tab].at;
+                    self.pane().v.want = vec![n.clone()];
+                    self.load(i, false);
+                    self.name_it(i, join(&dir, &n), &n, folder);
+                },
+            },
+            Msg::Gone { gen, paths } => for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes).filter(|p| p.v.gen == gen && p.v.deep) {
+                let keep: Vec<Entry> = p.v.items.iter().filter(|e| !paths.contains(&p.v.full(e))).cloned().collect();
+                p.v.fill(keep);
+            },
             Msg::Note(n) => self.say(n),
         }
         self.dirty = true;
@@ -475,14 +501,13 @@ impl Files {
             let p = &mut self.tabs[self.tab].panes[i];
             if p.v.deep {
                 // Search results are not watched, so drop what is gone.
-                let full: Vec<bool> = p.v.items.iter().map(|e| e.full.as_ref().is_some_and(|f| std::path::Path::new(f).symlink_metadata().is_ok())).collect();
-                if full.iter().any(|x| !x) { let keep: Vec<Entry> = p.v.items.iter().zip(&full).filter(|x| *x.1).map(|x| x.0.clone()).collect(); p.v.fill(keep) }
+                fshell::gone(self.port.clone(), p.v.gen, p.v.items.iter().map(|e| p.v.full(e)).collect());
             } else { self.load(i, false) }
         }
     }
 
     // ---- actions ----
-    fn job(&mut self, j: Job) -> Arc<AtomicBool> { fshell::start(self.port.clone(), j, false) }
+    fn job(&mut self, j: Job) -> Arc<AtomicBool> { fshell::start(self.port.clone(), j) }
     fn opened(&mut self, tab: bool) {
         let v = &self.here().v;
         let (dirs, files): (Vec<&Entry>, Vec<&Entry>) = v.picked().into_iter().partition(|e| e.is_dir());
@@ -491,22 +516,25 @@ impl Files {
         if !files.is_empty() { fshell::open(self.port.clone(), files, "") }
         if dirs.len() == 1 && !tab { self.go(&dirs[0]) } else { for d in dirs { self.add_tab(&d) } }
     }
-    fn made(&mut self, r: Result<String, String>) {
-        match r {
+    fn copy_out(&mut self, v: &[String], cut: bool) {
+        match fshell::clip(self.h, v, cut) {
+            Ok(_) => self.say(format!("{} {}. Paste where you want {}.", if v.len() == 1 { leaf(&v[0]) } else { format!("{} items", v.len()) }, if cut { "ready to move" } else { "copied" }, if v.len() == 1 { "it" } else { "them" })),
             Err(e) => self.say(e),
-            Ok(n) => {
-                let i = self.tabs[self.tab].at;
-                let p = self.pane();
-                let full = join(&p.v.path, &n);
-                p.v.want = vec![n.clone()];
-                self.load(i, false);
-                self.name_it(i, full, &n);
-            }
         }
     }
-    fn name_it(&mut self, pane: usize, full: String, name: &str) {
+    /// Starts typing a new name for an item in the focused view. False when it is not there.
+    fn rename(&mut self, full: &str) -> bool {
+        let i = self.tabs[self.tab].at;
+        let v = &mut self.pane().v;
+        let Some(k) = (0..v.order.len()).find(|k| v.at(*k).is_some_and(|e| v.full(e) == full)) else { return false };
+        let (name, dir) = v.at(k).map(|e| (e.name.clone(), e.is_dir())).unwrap_or_default();
+        v.only(k);
+        v.reveal = true;
+        self.name_it(i, full.into(), &name, dir);
+        true
+    }
+    fn name_it(&mut self, pane: usize, full: String, name: &str, dir: bool) {
         let mut e = Edit::new(name);
-        let dir = std::path::Path::new(&full).is_dir();
         // The part before the ending is selected, so typing keeps the kind of file.
         let x = ext_of(name).chars().count();
         if !dir && x > 0 { e.caret -= x + 1 }
@@ -527,33 +555,26 @@ impl Files {
             Do::OpenSide => if let Some(p) = picked.first().cloned() { if self.tabs[self.tab].panes.len() < 2 { self.act(Do::Split) } self.go_in(1 - i.min(1), &p) },
             Do::OpenWith => fshell::open(self.port.clone(), picked.into_iter().take(1).collect(), "openas"),
             Do::Cut | Do::Copy => if !picked.is_empty() && !fixed {
-                match clip(&picked, d == Do::Cut) { Ok(_) => self.say(format!("{} {}. Paste where you want {}.", if picked.len() == 1 { leaf(&picked[0]) } else { format!("{} items", picked.len()) }, if d == Do::Cut { "ready to move" } else { "copied" }, if picked.len() == 1 { "it" } else { "them" })), Err(e) => self.say(e) }
+                self.copy_out(&picked, d == Do::Cut);
             },
             Do::Paste => {
                 if !real { return self.say("Open a folder first, then paste.".into()) }
-                match fshell::clipboard() {
-                    Clip::Files(v, cut) => {
-                        if cut { fshell::clip_clear() }
-                        self.job(if cut { Job::Move(v, path) } else { Job::Copy(v, path) });
-                    }
-                    Clip::Other => fshell::verb(self.port.clone(), path, "paste"),
-                    Clip::Nothing => self.say("There are no files to paste.".into()),
-                }
+                fshell::paste(self.port.clone(), path);
             }
             Do::Duplicate => if real && !picked.is_empty() { self.job(Job::Copy(picked, path)); },
-            Do::CopyPath => { let v = if picked.is_empty() { vec![path] } else { picked }; fshell::text_set(self.h, &v.join("\r\n")); self.say(if v.len() == 1 { "Path copied.".into() } else { format!("{} paths copied.", v.len()) }) }
+            Do::CopyPath => { let v = if picked.is_empty() { vec![path] } else { picked }; let r = fshell::text_set(self.h, &v.join("\r\n")); self.say(if let Err(e) = r { e } else if v.len() == 1 { "Path copied.".into() } else { format!("{} paths copied.", v.len()) }) }
             Do::Rename => if !fixed {
                 let v = &self.here().v;
-                let e = v.at(v.focus).filter(|_| v.is_sel(v.focus)).or_else(|| v.picked().first().copied()).map(|e| (v.full(e), e.name.clone()));
-                if let Some((full, name)) = e { let p = self.pane(); if let Some(k) = (0..p.v.order.len()).find(|k| p.v.at(*k).is_some_and(|e| p.v.full(e) == full)) { p.v.only(k); p.v.reveal = true } self.name_it(i, full, &name) }
+                let e = v.at(v.focus).filter(|_| v.is_sel(v.focus)).or_else(|| v.picked().first().copied()).map(|e| v.full(e));
+                if let Some(full) = e { self.rename(&full); }
             },
             Do::Recycle | Do::Erase => if !picked.is_empty() {
                 if fixed { return self.say("Drives and these folders cannot be deleted from here.".into()) }
                 self.job(if d == Do::Erase { Job::Erase(picked) } else { Job::Recycle(picked) });
             },
-            Do::NewFolder => if real { let r = fshell::create(&path, "New folder", true); self.made(r) },
-            Do::NewFile => if real { let r = fshell::create(&path, "New text file.txt", false); self.made(r) },
-            Do::Undo => match self.undo.pop() { Some(u) => { self.note = None; fshell::start(self.port.clone(), u.job, true); } None => self.say("Nothing to undo here.".into()) },
+            Do::NewFolder => if real { fshell::make(self.port.clone(), path, true) },
+            Do::NewFile => if real { fshell::make(self.port.clone(), path, false) },
+            Do::Undo => match self.undo.pop() { Some(u) => { self.note = None; fshell::start_back(self.port.clone(), u); } None => self.say("Nothing to undo here.".into()) },
             Do::All => self.pane().v.all(),
             Do::Invert => self.pane().v.invert(),
             Do::Reload => { self.cache.clear(); self.asked.clear(); if deep { self.deep() } else { self.refresh() } fshell::drives(self.port.clone()) }
@@ -566,7 +587,7 @@ impl Files {
                 if x < 0. { (x, y) = r.map_or((200., 200.), |r| (r.x + 40., r.y + r.h)) }
                 let mut p = POINT { x: x as i32, y: y as i32 };
                 unsafe { ClientToScreen(self.h as _, &mut p); }
-                if real || !picked.is_empty() { fshell::windows_menu(self.port.clone(), if real { path } else { picked.first().map(|p| parent(p)).unwrap_or_default() }, picked, (p.x, p.y), key(VK_SHIFT)) }
+                if real || !picked.is_empty() { fshell::windows_menu(self.port.clone(), if real { path } else { picked.first().map(|p| parent(p)).unwrap_or_default() }, picked, fixed, (p.x, p.y), key(VK_SHIFT)) }
             }
             Do::Terminal => if real { if !shell_in("wt.exe", &format!("-d \"{}\"", path.trim_end_matches('\\').to_string() + if is_root(&path) { "\\\\" } else { "" }), &path) { shell_in("powershell.exe", "", &path); } },
             Do::Explorer => { let e = explorer(); if path.is_empty() { shell_in(&e, "", "") } else if let Some(f) = picked.first() { shell_in(&e, &format!("/select,\"{f}\""), "") } else { shell_in(&e, &format!("\"{path}\""), "") }; }
@@ -1448,8 +1469,8 @@ impl Files {
             VK_TAB => self.stop_edit(true),
             // From the search field straight into the results.
             VK_DOWN if f == Field::Search => { self.edit = None; let v = &mut self.pane().v; if v.count() == 0 { v.only(0) } v.reveal = true }
-            0x43 | 0x58 if ctrl => { let t = e.picked(); if vk == 0x58 { e.insert("") } if !t.is_empty() { fshell::text_set(self.h, &t) } self.edited() }
-            0x56 if ctrl => { let t = fshell::text_get(); if let Some((_, e)) = &mut self.edit { e.insert(t.lines().next().unwrap_or("")) } self.edited() }
+            0x43 | 0x58 if ctrl => { let t = e.picked(); if vk == 0x58 { e.insert("") } if !t.is_empty() { let _ = fshell::text_set(self.h, &t); } self.edited() }
+            0x56 if ctrl => { match fshell::text_get() { Some(t) => { e.insert(t.lines().next().unwrap_or("")); self.edited() } None => self.say("The program you copied from does not answer.".into()) } }
             _ => if e.key(vk, ctrl, shift) { self.edited() } else if ctrl || vk >= VK_F1 && vk <= VK_F12 { let k = [0x54, 0x57, VK_TAB].contains(&vk); if k { self.stop_edit(true); self.keyed(vk) } },
         }
     }
