@@ -141,7 +141,7 @@ pub fn open(path: &str) -> Result<(Arc<Zip>, bool), String> {
     let m = f.metadata().map_err(trouble)?;
     let (len, changed) = (m.len(), std::os::windows::fs::MetadataExt::last_write_time(&m));
     let lock = || LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((l, c, z)) = &*lock() { if (*l, *c) == (len, changed) && same(&z.path, path) { return Ok((z.clone(), false)) } }
+    if let Some((l, c, z)) = &*lock() { if (*l, *c) == (len, changed) && same(&z.path, path) && z.zone == zone_of(path) { return Ok((z.clone(), false)) } }
     let z = Arc::new(read(&mut f, len, path)?);
     *lock() = Some((len, changed, z.clone()));
     Ok((z, true))
@@ -194,14 +194,19 @@ fn read(f: &mut File, len: u64, path: &str) -> Result<Zip, String> {
     }
     // Small zips count up to 65,535 and start over.
     if seen < count { return Err(bad()) }
+    Ok(Zip { path: path.into(), nodes: b.nodes, find: b.find, skipped, zone: zone_of(path) })
+}
+/// The mark Windows puts on downloads.
+fn zone_of(path: &str) -> Option<Vec<u8>> {
     let mut zone = vec![];
-    let zone = File::open(long(path) + ":Zone.Identifier").ok().and_then(|f| f.take(4096).read_to_end(&mut zone).ok()).map(|_| zone);
-    Ok(Zip { path: path.into(), nodes: b.nodes, find: b.find, skipped, zone })
+    File::open(long(path) + ":Zone.Identifier").ok().and_then(|f| f.take(4096).read_to_end(&mut zone).ok()).map(|_| zone)
 }
 
 /// What came of taking things out.
 #[derive(Default, Debug)]
-pub struct Out { pub made: Vec<String>, pub files: usize, pub bad: Vec<(String, String)>, pub stopped: bool, pub err: Option<String> }
+pub struct Out { pub made: Vec<String>, pub files: usize, pub bad: Vec<(String, String)>, pub stopped: bool, pub err: Option<String>,
+    /// Every file written, for copies only: just these are thrown away later.
+    pub wrote: Vec<String> }
 enum Fail { This(String), All(String), Stop }
 
 impl Zip {
@@ -232,7 +237,7 @@ impl Zip {
 
     /// Writes items into `dest`, which has to exist, or into a new folder there. Never writes to anything that was there before.
     pub fn extract(&self, picks: &[String], dest: &str, folder: Option<&str>, stop: &AtomicBool, step: &mut dyn FnMut(u64, u64)) -> Out {
-        let mut out = Out::default();
+        let (mut out, copy) = (Out::default(), passing(dest));
         let picks: Vec<u32> = if picks.is_empty() { self.nodes[0].kids.clone() } else { picks.iter().filter_map(|p| self.at(p)).filter(|i| *i != 0).collect() };
         let (mut total, mut files, mut locked, mut todo) = (0u64, 0usize, 0usize, picks.clone());
         while let Some(i) = todo.pop() { let n = &self.nodes[i as usize]; todo.extend(&n.kids); if !n.dir { files += 1; locked += n.locked as usize; total = total.saturating_add(n.size) } }
@@ -261,7 +266,7 @@ impl Zip {
             }
             let before = done;
             match self.write(n, &mut f, &dir, &mut buf, stop, &mut |k| { done += k; step(done, total) }) {
-                Ok(p) => { out.files += 1; if top { out.made.push(p) } }
+                Ok(p) => { out.files += 1; if copy { out.wrote.push(p.clone()) } if top { out.made.push(p) } }
                 Err(Fail::This(e)) => { done = before + n.size; out.bad.push((n.name.clone(), e)) }
                 Err(Fail::All(e)) => { out.err = Some(e); break }
                 Err(Fail::Stop) => { out.stopped = true; break }
@@ -327,17 +332,54 @@ pub fn copy_room() -> Result<String, String> {
     let d = copies();
     std::fs::create_dir_all(&d).and_then(|_| fresh_dir(&d.to_string_lossy(), &format!("{}", std::process::id()))).map_err(|e| format!("No copy could be made: {e}"))
 }
-/// Throws away copies from more than two days ago. Files that are still open stay.
+const LIST: &str = ".list";
+fn stamp(p: &str) -> Option<(u64, u64)> { std::fs::symlink_metadata(long(p)).ok().filter(|m| m.is_file()).map(|m| (m.len(), std::os::windows::fs::MetadataExt::last_write_time(&m))) }
+/// Writes down which copies were made, beside their folder. Without this list nothing is ever thrown away.
+pub fn note_copies(room: &str, wrote: &[String]) {
+    let t: String = wrote.iter().filter_map(|p| { let (len, time) = stamp(p)?; Some(format!("{len}|{time}|{}\n", p.get(room.len() + 1..)?)) }).collect();
+    let _ = std::fs::write(long(&format!("{room}{LIST}")), t);
+}
+/// Removes the listed files that are still as they were, then folders with nothing left in them.
+fn clear_room(dir: &str, inner: &str, known: &HashMap<&str, (u64, u64)>) {
+    for e in std::fs::read_dir(long(dir)).into_iter().flatten().flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        let (p, i) = (join(dir, &name), if inner.is_empty() { name } else { join(inner, &name) });
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() { clear_room(&p, &i, known) } else if kind.is_file() && known.get(i.as_str()).is_some_and(|k| stamp(&p) == Some(*k)) { drop_copy(&p) }
+    }
+    let _ = std::fs::remove_dir(long(dir));
+}
+/// Copies are read-only, so that goes first. One that is still open stays, and stays read-only.
+fn drop_copy(p: &str) {
+    let lock = |on: bool| if let Ok(m) = std::fs::metadata(long(p)) { let mut m = m.permissions(); if m.readonly() != on { m.set_readonly(on); let _ = std::fs::set_permissions(long(p), m); } };
+    let was = std::fs::metadata(long(p)).is_ok_and(|m| m.permissions().readonly());
+    lock(false);
+    if std::fs::remove_file(long(p)).is_err() && was { lock(true) }
+}
+/// Throws away copies from more than two days ago. Files that are still open stay, and so does everything that Plume did not put there or that was changed since.
 pub fn sweep(age: std::time::Duration) {
     let d = copies();
     if !std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) { return }
     for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
         let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t >= age));
-        if old && e.file_type().is_ok_and(|t| t.is_dir()) { let _ = std::fs::remove_dir_all(e.path()); }
+        let path = e.path().to_string_lossy().into_owned();
+        let Some(room) = path.strip_suffix(LIST).filter(|_| old && e.file_type().is_ok_and(|t| t.is_file())) else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let known = text.lines().filter_map(|l| { let mut l = l.splitn(3, '|'); let (a, b) = (l.next()?.parse().ok()?, l.next()?.parse().ok()?); Some((l.next()?, (a, b))) }).collect();
+        if std::fs::symlink_metadata(room).is_ok_and(|m| m.is_dir()) { clear_room(room, "", &known) }
+        // The list stays for as long as the folder does.
+        if matches!(std::fs::symlink_metadata(room), Err(e) if e.kind() == ErrorKind::NotFound) { let _ = std::fs::remove_file(&path); }
     }
 }
-/// Things that start a program. Those need the files around them and should not run from a copy.
-pub fn runs(name: &str) -> bool { ["exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "jar", "msc", "appref-ms", "application"].contains(&ext_of(name).to_lowercase().as_str()) }
+/// Things that start a program or change settings. Those need the files around them and should not run from a copy.
+const RUNS: &str = " exe com scr pif bat cmd ps1 ps1xml psc1 psm1 vbs vbe vb js jse ws wsf wsh wsc sct hta chm hlp lnk url website scf reg inf ins isp cpl jar jnlp msc msi msp msu mst msix msixbundle appx appxbundle appinstaller appref-ms application xbap xll gadget settingcontent-ms library-ms search-ms searchconnector-ms diagcab diagcfg diagpkg theme themepack deskthemepack rdp udl webpnp iso img vhd vhdx py pyw pyz pyzw ahk mdb mde ade adp mda mdw accdb accde accda ";
+pub fn runs(name: &str) -> bool {
+    let x = ext_of(name).to_lowercase();
+    // Windows has a list too, which can grow with updates.
+    !x.is_empty() && (RUNS.contains(&format!(" {x} ")) || unsafe { windows_sys::Win32::UI::Shell::AssocIsDangerous(wide(&format!(".{x}")).as_ptr()) != 0 })
+}
+/// Says what a zip holds that Plume leaves out.
+pub fn left_out(n: usize) -> Option<String> { (n > 0).then(|| format!("{} with an unsafe name left out of this zip file.", if n == 1 { "1 item".into() } else { format!("{n} items") })) }
 
 #[cfg(test)]
 mod tests {
@@ -568,12 +610,42 @@ mod tests {
         let b = copy_room().unwrap();
         assert!(a != b);
         std::fs::write(join(&a, "x"), "x").unwrap();
+        // Copies in a folder, one of them changed since, and somebody's own file beside them.
+        std::fs::create_dir(join(&b, "d")).unwrap();
+        for n in ["d\\copy.txt", "d\\changed.txt"] { std::fs::write(join(&b, n), "abc").unwrap() }
+        note_copies(&a, &[join(&a, "x")]);
+        note_copies(&b, &["d\\copy.txt", "d\\changed.txt"].map(|n| join(&b, n)));
+        std::fs::write(join(&b, "d\\changed.txt"), "abcd").unwrap();
+        std::fs::write(join(&b, "d\\My letter.docx"), "mine").unwrap();
+        // A folder without a list, as after a crash, is left alone.
+        let c = copy_room().unwrap();
+        std::fs::write(join(&c, "y"), "y").unwrap();
         let mut p = std::fs::metadata(join(&a, "x")).unwrap().permissions(); p.set_readonly(true);
         std::fs::set_permissions(join(&a, "x"), p).unwrap();
         sweep(std::time::Duration::from_secs(3600));
         assert!(std::fs::metadata(&a).is_ok());
         sweep(std::time::Duration::ZERO);
-        assert!(std::fs::metadata(&a).is_err() && std::fs::metadata(&b).is_err());
+        assert!(std::fs::metadata(&a).is_err() && std::fs::metadata(format!("{a}{LIST}")).is_err());
+        let left = |p: &str| { let mut v: Vec<_> = std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect(); v.sort(); v };
+        assert_eq!((left(&join(&b, "d")), left(&c)), (vec!["My letter.docx".to_string(), "changed.txt".into()], vec!["y".to_string()]));
+        // A copy that is still open stays, and goes the next time.
+        let o = copy_room().unwrap();
+        std::fs::write(join(&o, "x"), "x").unwrap();
+        note_copies(&o, &[join(&o, "x")]);
+        let held = OpenOptions::new().read(true).share_mode(1).open(join(&o, "x")).unwrap();
+        sweep(std::time::Duration::ZERO);
+        assert!(std::fs::metadata(join(&o, "x")).is_ok());
+        drop(held);
+        sweep(std::time::Duration::ZERO);
+        assert!(std::fs::metadata(&o).is_err());
+        for p in [&b, &c] { std::fs::remove_dir_all(p).unwrap() }
+        std::fs::remove_file(format!("{b}{LIST}")).unwrap();
         let _ = std::fs::remove_dir(copies());
+    }
+    #[test]
+    fn programs_are_told_from_documents() {
+        for x in RUNS.split_whitespace() { assert!(runs(&format!("a.{x}")) && runs(&format!("A.{}", x.to_uppercase())), "{x}") }
+        for x in ["zip", "txt", "pdf", "docx", "xlsx", "pptx", "jpg", "png", "gif", "webp", "svg", "mp3", "mp4", "mkv", "csv", "json", "xml", "htm", "html", "md", "log", "ini", "rtf", "odt", "7z", "rar", "ttf", "psd", "blend", "rbxl", "lua", "rs"] { assert!(!runs(&format!("a.{x}")), "{x}") }
+        assert!(!runs("exe") && !runs("Makefile"));
     }
 }

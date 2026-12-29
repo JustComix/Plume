@@ -215,6 +215,9 @@ pub fn uninstall() {
         if com::get_task(NAME).is_some_and(|x| x.to_lowercase().contains(&escape(&exe.to_string_lossy()).to_lowercase())) { com::set_task(NAME, None); }
     }
     tidy();
+    // Unchanged copies out of zip files do not stay behind either.
+    crate::zipdir::sweep(Duration::ZERO);
+    let _ = std::fs::remove_dir(std::env::temp_dir().join("Plume Files"));
     for f in FILES { let _ = std::fs::remove_file(dir.join(f)); }
     for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() { let n = f.file_name().to_string_lossy().to_lowercase(); if n.starts_with("plume.ini.") && n.ends_with(".tmp") { let _ = std::fs::remove_file(f.path()); } }
     for d in ["pins", "themes"] { let _ = std::fs::remove_dir_all(dir.join(d)); }

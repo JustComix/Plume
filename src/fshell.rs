@@ -132,7 +132,7 @@ pub fn list(port: Port, gen: u64, path: String, sort: Sort, live: Arc<AtomicBool
     spawn(move || {
         if let Some((zip, inner)) = crate::zipdir::locate(&path) {
             let r = crate::zipdir::open(&zip).and_then(|(z, fresh)| {
-                if fresh && z.skipped > 0 { port.send(Msg::Note(format!("{} with an unsafe name left out of this zip file.", if z.skipped == 1 { "1 item".into() } else { format!("{} items", z.skipped) }))); }
+                if let Some(t) = crate::zipdir::left_out(z.skipped).filter(|_| fresh) { port.send(Msg::Note(t)); }
                 z.list(&inner)
             });
             if !live.load(SeqCst) { return }
@@ -678,6 +678,7 @@ pub fn unzip(port: Port, paths: Vec<String>, how: Take) {
             port.send(Msg::Busy { stop: stop.clone(), text: None });
             let bad = o.bad.first().map(|(n, e)| if o.bad.len() == 1 { format!("\"{n}\" could not be extracted: {e}.") } else { format!("{} items could not be extracted. The first is \"{n}\": {e}.", o.bad.len()) });
             if look {
+                z::note_copies(&dest, &o.wrote);
                 if o.stopped { return Ok(()) }
                 if let Some(e) = o.err.or(bad) { return Err(e) }
                 if how == Take::Copy { port.send(Msg::Copied { paths: o.made, turn }); return Ok(()) }
@@ -692,6 +693,8 @@ pub fn unzip(port: Port, paths: Vec<String>, how: Take) {
                 return Ok(());
             }
             let err = o.err.or_else(|| if o.stopped { Some(if o.made.is_empty() { "Stopped. Nothing was extracted.".into() } else { "Stopped. What was extracted so far is still there.".into() }) } else { bad });
+            // Said every time, as the zip may be deleted next.
+            let err = match (err, z::left_out(all.skipped)) { (Some(a), Some(b)) => Some(format!("{a} {b}")), (a, b) => a.or(b) };
             let undo = (!o.made.is_empty()).then(|| Undo { what: format!("extracting {}", if o.files == 1 { "1 file".into() } else { format!("{} files", o.files) }), job: Job::Recycle(o.made.clone()), left: 0 });
             if err.is_none() || !o.stopped { port.send(Msg::Out { zip, made: o.made.clone() }); }
             port.send(Msg::Done(Outcome { made: o.made, undo, err, ..Default::default() }));

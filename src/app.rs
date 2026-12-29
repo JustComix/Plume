@@ -1948,7 +1948,7 @@ fn other_minimize_mod() -> bool {
 fn spawn_launch(f: String, a: String) {
     std::thread::spawn(move || {
         com::init();
-        if a.is_empty() { if let Some(p) = com::folder_of(&f).filter(|_| Cfg::load().on(K::FilesOn)) { return crate::files::open(&p) } }
+        if a.is_empty() && Cfg::load().on(K::FilesOn) { if let Some(p) = com::folder_of(&f) { return crate::files::open(&p) } }
         launch(&f, &a);
     });
 }
