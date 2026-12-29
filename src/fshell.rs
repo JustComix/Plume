@@ -567,6 +567,20 @@ fn pump(mut until: impl FnMut() -> bool) {
     }
 }
 
+/// Runs something of Windows that may go on after it returns. It holds a reference to this thread for as long as it needs it, and the thread answers until then.
+unsafe fn held<T>(f: impl FnOnce() -> T) -> T {
+    let count = Box::leak(Box::new(0i32));
+    let mut hold = None;
+    if SHCreateThreadRef(count, &mut hold).is_ok() { let _ = SHSetThreadRef(hold.as_ref()); }
+    let r = f();
+    drop(hold.take());
+    let _ = SHSetThreadRef(None);
+    let c = std::sync::atomic::AtomicI32::from_ptr(count);
+    let t = Instant::now();
+    pump(|| t.elapsed() > Duration::from_millis(300) && c.load(SeqCst) <= 0);
+    r
+}
+
 // Clipboard and drag and drop
 
 /// A shell data object for these paths: what Windows programs expect to be dropped or pasted.
@@ -816,20 +830,11 @@ pub fn windows_menu(port: Port, dir: String, paths: Vec<String>, at: (i32, i32),
                 let verb = unwide(&b).to_lowercase();
                 if ["rename", "delete", "cut", "copy", "paste"].contains(&verb.as_str()) { port.send(Msg::Verb(verb)); }
                 else {
-                    // Some commands go on after this returns. They hold a reference to the thread for as long as they need it.
-                    let count = Box::leak(Box::new(0i32));
-                    let mut hold = None;
-                    if SHCreateThreadRef(count, &mut hold).is_ok() { let _ = SHSetThreadRef(hold.as_ref()); }
                     let v = PCSTR((id as usize - 1) as *const u8);
                     let d = std::ffi::CString::new(dir.as_str()).unwrap_or_default();
                     let dw = wide(&dir);
                     let i = CMINVOKECOMMANDINFOEX { cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32, fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE, hwnd: own, lpVerb: v, lpVerbW: PCWSTR((id as usize - 1) as *const u16), lpDirectory: PCSTR(d.as_ptr() as _), lpDirectoryW: PCWSTR(dw.as_ptr()), nShow: 1, ptInvoke: POINT { x: at.0, y: at.1 }, ..Default::default() };
-                    let r = cm.InvokeCommand(&i as *const _ as *const CMINVOKECOMMANDINFO);
-                    drop(hold.take());
-                    let _ = SHSetThreadRef(None);
-                    let c = std::sync::atomic::AtomicI32::from_ptr(count);
-                    let t = Instant::now();
-                    pump(|| t.elapsed() > Duration::from_millis(300) && c.load(SeqCst) <= 0);
+                    let r = held(|| cm.InvokeCommand(&i as *const _ as *const CMINVOKECOMMANDINFO));
                     if let Err(e) = r { if !matches!(e.code().0 as u32, 0x800704C7 | 0x80270000) { port.send(Msg::Note(say(e))); } }
                 }
             }
@@ -854,7 +859,7 @@ pub fn verb(port: Port, dir: String, verb: &'static str) {
             let _ = cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL);
             let v = std::ffi::CString::new(verb).unwrap_or_default();
             let c = CMINVOKECOMMANDINFO { cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32, hwnd: hwnd(port.h), lpVerb: PCSTR(v.as_ptr() as _), nShow: 1, ..Default::default() };
-            let r = cm.InvokeCommand(&c);
+            let r = held(|| cm.InvokeCommand(&c));
             let _ = wm::DestroyMenu(menu);
             r
         };
@@ -864,9 +869,30 @@ pub fn verb(port: Port, dir: String, verb: &'static str) {
 /// The Windows properties window. It lives on this thread, which stays until it is closed.
 pub fn properties(port: Port, paths: Vec<String>) {
     spawn(move || unsafe {
-        let r = data_object(&paths).and_then(|d| SHMultiFileProperties(&d, 0).map_err(|e| e.message()));
+        if let [p] = &paths[..] {
+            // Windows opens the pages on a thread of its own.
+            if !SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(wide(p).as_ptr()), None).as_bool() { port.send(Msg::Note("Windows has no properties for this item.".into())); }
+            return;
+        }
+        let r = brothers(&paths).and_then(|d| held(|| SHMultiFileProperties(&d, 0)).map_err(|e| e.message()));
         if let Err(e) = r { port.send(Msg::Note(e)); }
     });
+}
+/// Like `data_object`, but as names inside one folder, which is the only kind the properties pages understand.
+fn brothers(paths: &[String]) -> Result<IDataObject, String> {
+    let dir = parent(&paths[0]);
+    if dir.is_empty() || paths.iter().any(|p| !same(&parent(p), &dir)) { return Err("Windows shows the properties of several items only when they are in the same folder.".into()) }
+    unsafe {
+        let mut ids: Vec<*const ITEMIDLIST> = vec![];
+        let mut err = None;
+        for p in paths.iter().chain([&dir]) { match item(p).and_then(|i| SHGetIDListFromObject(&i).map_err(|e| e.message())) { Ok(i) => ids.push(i), Err(e) => { err = Some(e); break } } }
+        let r = if let Some(e) = err { Err(e) } else {
+            let names: Vec<*const ITEMIDLIST> = ids[..paths.len()].iter().map(|i| ILFindLastID(*i) as *const _).collect();
+            SHCreateDataObject(Some(ids[paths.len()]), Some(&names), None::<&IDataObject>).map_err(|e| e.message())
+        };
+        for i in ids { CoTaskMemFree(Some(i as _)) }
+        r
+    }
 }
 
 /// Small cache of finished icons with a size limit. The oldest go first.

@@ -84,6 +84,8 @@ thread_local! {
     static APP: RefCell<Option<Files>> = const { RefCell::new(None) };
     /// Paths handed over by other copies of the program.
     static INBOX: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+    /// When that last happened.
+    static ASKED: Cell<u32> = const { Cell::new(0) };
     /// Windows is running its own loop: moving, resizing or dragging.
     static NESTED: Cell<bool> = const { Cell::new(false) };
     /// Height of the tab strip, the maximize button, and the parts of the strip that are not for moving the window.
@@ -141,11 +143,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_SYSCHAR if matches!(w, 13 | 0x44 | 0x64) => return 0,
         WM_XBUTTONDOWN => { push(ev); return 1 }
         WM_SETCURSOR if l & 0xffff == HTCLIENT as isize => { SetCursor(LoadCursorW(std::ptr::null_mut(), POINTER.get())); return 1 }
+        // Windows hands over a request to open something before a close that already waits in line. The later wish counts.
+        WM_CLOSE if InSendMessage() == 0 && windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(ASKED.get()) < 3000 && (ASKED.get().wrapping_sub(GetMessageTime() as u32) as i32) >= 0 => return 0,
         WM_COPYDATA => {
             let c = &*(l as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
             if c.dwData != 0x504C || c.cbData > 131_072 { return 0 }
             let s = if c.lpData.is_null() || c.cbData < 2 { String::new() } else { let mut v = vec![0u16; c.cbData as usize / 2]; std::ptr::copy_nonoverlapping(c.lpData as *const u8, v.as_mut_ptr() as *mut u8, v.len() * 2); unwide(&v) };
             INBOX.with(|b| b.borrow_mut().push(s));
+            ASKED.set(windows_sys::Win32::System::SystemInformation::GetTickCount());
             push(Ev { wp: 0, lp: 0, ..ev });
             return 1;
         }
@@ -655,7 +660,7 @@ impl Files {
         if !self.tabs.is_empty() { self.stop_edit(true) }
         self.menu = None;
         if !self.tabs.is_empty() { self.save() }
-        if WORKING.load(SeqCst) == 0 { unsafe { DestroyWindow(self.h as _); PostQuitMessage(0); } return }
+        if WORKING.load(SeqCst) == 0 { return self.end() }
         self.leaving = true;
         unsafe { ShowWindow(self.h as _, SW_HIDE); }
         self.tick_on();
@@ -1665,12 +1670,17 @@ impl Files {
     }
 
     /// A slow timer runs only while something is due.
+    fn end(&mut self) {
+        unsafe { DestroyWindow(self.h as _); PostQuitMessage(0); }
+        // Asked to open something in the very moment it closed: a new window does that.
+        for p in INBOX.with(|b| std::mem::take(&mut *b.borrow_mut())) { start(&[], &p) }
+    }
     fn tick_on(&mut self) {
         let need = self.leaving || self.note.is_some() || self.typed.1.is_some() || self.tabs.get(self.tab).is_some_and(|t| t.panes.iter().any(|p| p.due.is_some() || p.busy));
         if need != self.timer { self.timer = need; unsafe { if need { SetTimer(self.h as _, 1, 50, None); } else { KillTimer(self.h as _, 1); } } }
     }
     fn tick(&mut self) {
-        if self.leaving { if WORKING.load(SeqCst) == 0 { unsafe { DestroyWindow(self.h as _); PostQuitMessage(0); } } return }
+        if self.leaving { if WORKING.load(SeqCst) == 0 { self.end() } return }
         let now = Instant::now();
         if self.note.as_ref().is_some_and(|n| n.1.elapsed() > Duration::from_secs(if n.2 { 10 } else { 6 })) { self.note = None; self.dirty = true }
         if self.typed.1.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) { self.typed = (String::new(), None); self.dirty = true }
