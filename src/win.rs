@@ -40,6 +40,8 @@ pub const M_ALIGN: u32 = WM_APP + 10;
 pub const M_WIDGET: u32 = WM_APP + 11;
 pub const M_PINS: u32 = WM_APP + 12;
 pub const M_UPDATE: u32 = WM_APP + 13;
+/// The file explorer has answers waiting from its background threads.
+pub const M_FILES: u32 = WM_APP + 14;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Ev { pub h: H, pub msg: u32, pub wp: usize, pub lp: isize }
@@ -87,7 +89,7 @@ pub unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             return 0;
         }
         WM_CLOSE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL
-        | WM_KEYDOWN | WM_CHAR | WM_TIMER | WM_DROPFILES | WM_CAPTURECHANGED | M_RELOAD..=M_UPDATE => {
+        | WM_KEYDOWN | WM_CHAR | WM_TIMER | WM_DROPFILES | WM_CAPTURECHANGED | M_RELOAD..=M_FILES => {
             push(e);
             return 0;
         }

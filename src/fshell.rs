@@ -1,0 +1,1050 @@
+//! The file explorer's side of Windows: reading folders, icons, file actions, clipboard, drag and drop and the Windows menu.
+//! Everything that can be slow runs on its own thread and answers through a channel, so the window never waits for a disk.
+use crate::canvas::Image;
+use crate::fmodel::*;
+use crate::win::{unwide, wide, H, M_FILES};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::mem::{size_of, zeroed, ManuallyDrop};
+use std::ptr::{null, null_mut};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::SeqCst};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{implement, Interface, Ref, HRESULT, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, HGLOBAL, HWND, LPARAM, LRESULT, POINT, POINTL, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::System::Com::StructuredStorage::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::*;
+use windows::Win32::System::SystemServices::*;
+use windows::Win32::UI::Controls::IImageList;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyChangeArray;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging as wm;
+use windows_sys::Win32::Storage::FileSystem as fs;
+
+/// Answers from the background.
+pub enum Msg {
+    /// Folder contents: for which view generation, whether that is all, and what went wrong.
+    List { gen: u64, items: Vec<Entry>, done: bool, err: Option<String> },
+    /// More search results.
+    Found { gen: u64, items: Vec<Entry>, done: bool, scanned: usize },
+    Icon { key: IconKey, size: i32, image: Option<Image> },
+    TypeName { ext: String, name: String },
+    Drives(Vec<Entry>),
+    Space { path: String, free: u64, total: u64 },
+    /// Something in this folder changed.
+    Changed(String),
+    /// A file action ended.
+    Done(Outcome),
+    /// Open this folder in the focused view, or in a new tab.
+    Go { path: String, tab: bool },
+    /// The Windows menu asked for something Plume does itself.
+    Verb(String),
+    Note(String),
+}
+
+/// Where answers go. Sending also wakes the window.
+#[derive(Clone)]
+pub struct Port { pub tx: Sender<Msg>, pub h: H }
+impl Port {
+    pub fn send(&self, m: Msg) -> bool {
+        let ok = self.tx.send(m).is_ok();
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(self.h as _, M_FILES, 0, 0); }
+        ok
+    }
+}
+
+/// File actions that are still running. The program does not end before they do.
+pub static WORKING: AtomicUsize = AtomicUsize::new(0);
+struct Working;
+impl Working { fn new() -> Working { WORKING.fetch_add(1, SeqCst); Working } }
+impl Drop for Working { fn drop(&mut self) { WORKING.fetch_sub(1, SeqCst); } }
+
+/// A thread that may use COM and shell objects.
+fn spawn(f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().stack_size(1 << 20).spawn(move || unsafe {
+        let ok = OleInitialize(None).is_ok();
+        f();
+        if ok { OleUninitialize() }
+    });
+}
+
+fn hwnd(h: H) -> HWND { HWND(h as _) }
+fn why(code: u32) -> String {
+    match code {
+        2 | 3 => "This folder does not exist anymore.".into(),
+        5 => "Windows does not let you open this folder without administrator rights.".into(),
+        21 => "This drive is empty or not ready.".into(),
+        53 | 67 | 1231 | 1232 => "This computer or network folder cannot be reached.".into(),
+        _ => std::io::Error::from_raw_os_error(code as i32).to_string().split(" (os error").next().unwrap_or("").to_string(),
+    }
+}
+
+/// Lets paths go past 260 characters.
+fn long(p: &str) -> String {
+    if p.starts_with("\\\\?\\") || p.len() < 240 { p.into() } else if let Some(r) = p.strip_prefix("\\\\") { format!("\\\\?\\UNC\\{r}") } else { format!("\\\\?\\{p}") }
+}
+
+// Folder contents
+
+fn scan(dir: &str, mut each: impl FnMut(Entry) -> bool) -> Result<(), u32> {
+    unsafe {
+        let mut d: fs::WIN32_FIND_DATAW = zeroed();
+        let h = fs::FindFirstFileExW(wide(&long(&join(dir, "*"))).as_ptr(), fs::FindExInfoBasic, &mut d as *mut _ as _, fs::FindExSearchNameMatch, null(), fs::FIND_FIRST_EX_LARGE_FETCH);
+        if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            // An empty drive has no entries at all, which is not a problem.
+            let e = windows_sys::Win32::Foundation::GetLastError();
+            return if e == 2 && is_root(dir) { Ok(()) } else { Err(e) };
+        }
+        loop {
+            let name = unwide(&d.cFileName);
+            if name != "." && name != ".." {
+                let t = |f: windows_sys::Win32::Foundation::FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+                let e = Entry { key: sort_key(&name), name, attr: d.dwFileAttributes, size: (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64, time: t(d.ftLastWriteTime), full: None, free: None };
+                if !each(e) { break }
+            }
+            if fs::FindNextFileW(h, &mut d) == 0 {
+                let e = windows_sys::Win32::Foundation::GetLastError();
+                fs::FindClose(h);
+                return if e == 18 { Ok(()) } else { Err(e) };
+            }
+        }
+        fs::FindClose(h);
+        Ok(())
+    }
+}
+
+/// Reads a folder in the background. Long ones show up in parts, ever larger, so a slow disk still shows something soon.
+pub fn list(port: Port, gen: u64, path: String, sort: Sort, live: Arc<AtomicBool>) {
+    spawn(move || {
+        let start = Instant::now();
+        let mut next = Duration::from_millis(120);
+        let mut v: Vec<Entry> = vec![];
+        let r = scan(&path, |e| {
+            v.push(e);
+            if v.len() % 64 == 0 {
+                if !live.load(SeqCst) { return false }
+                if start.elapsed() > next {
+                    next = start.elapsed() * 2;
+                    let mut part = v.clone();
+                    part.sort_by(|a, b| compare(a, b, sort));
+                    port.send(Msg::List { gen, items: part, done: false, err: None });
+                }
+            }
+            true
+        });
+        if !live.load(SeqCst) { return }
+        v.sort_by(|a, b| compare(a, b, sort));
+        port.send(Msg::List { gen, items: v, done: true, err: r.err().map(why) });
+        space(&port, &path);
+    });
+}
+
+fn space(port: &Port, path: &str) {
+    unsafe {
+        let (mut free, mut total) = (0u64, 0u64);
+        if fs::GetDiskFreeSpaceExW(wide(&join(path, "")).as_ptr(), &mut free, &mut total, null_mut()) != 0 { port.send(Msg::Space { path: path.into(), free, total }); }
+    }
+}
+
+/// Looks for names in every folder below. Links to other folders are not followed, so it cannot run in circles.
+pub fn search(port: Port, gen: u64, path: String, words: String, hidden: bool, live: Arc<AtomicBool>) {
+    spawn(move || {
+        let words = words.to_lowercase();
+        let words: Vec<&str> = words.split_whitespace().collect();
+        let (mut todo, mut batch, mut scanned, mut total) = (std::collections::VecDeque::from([path.clone()]), vec![], 0usize, 0usize);
+        let mut sent = Instant::now();
+        while let Some(dir) = todo.pop_front() {
+            let _ = scan(&dir, |mut e| {
+                scanned += 1;
+                if e.hidden() && !hidden { return live.load(SeqCst) }
+                let full = join(&dir, &e.name);
+                if e.is_dir() && e.attr & fs::FILE_ATTRIBUTE_REPARSE_POINT == 0 { todo.push_back(full.clone()) }
+                let n = e.name.to_lowercase();
+                if words.iter().all(|w| matches(&n, w)) { e.full = Some(full); batch.push(e); total += 1 }
+                if sent.elapsed() > Duration::from_millis(200) {
+                    sent = Instant::now();
+                    port.send(Msg::Found { gen, items: std::mem::take(&mut batch), done: false, scanned });
+                }
+                live.load(SeqCst) && total < 20_000
+            });
+            if !live.load(SeqCst) { return }
+            if total >= 20_000 { break }
+        }
+        port.send(Msg::Found { gen, items: batch, done: true, scanned });
+    });
+}
+
+fn known(id: &windows::core::GUID) -> Option<String> {
+    unsafe { let p = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?; let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s }
+}
+/// The folders everybody has, wherever they were moved to.
+pub fn home_folders() -> Vec<String> {
+    [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos].iter().filter_map(|g| known(g)).collect()
+}
+
+/// Lists the drives at once by letter, then fills in names and sizes as each one answers.
+pub fn drives(port: Port) {
+    spawn(move || unsafe {
+        let mask = fs::GetLogicalDrives();
+        let all: Vec<Entry> = (0..26u8).filter(|i| mask >> i & 1 == 1).map(|i| {
+            let root = format!("{}:\\", (b'A' + i) as char);
+            let kind = match fs::GetDriveTypeW(wide(&root).as_ptr()) { 2 => "Removable drive", 4 => "Network drive", 5 => "Disc drive", _ => "Local disk" };
+            Entry { name: format!("{kind} ({}:)", (b'A' + i) as char), attr: fs::FILE_ATTRIBUTE_DIRECTORY, full: Some(root), ..Default::default() }
+        }).collect();
+        port.send(Msg::Drives(all.clone()));
+        let all = Arc::new(Mutex::new(all));
+        for i in 0..all.lock().unwrap().len() {
+            let (all, port) = (all.clone(), port.clone());
+            spawn(move || {
+                let root = all.lock().unwrap()[i].full.clone().unwrap_or_default();
+                let (mut name, mut free, mut total) = ([0u16; 262], 0u64, 0u64);
+                let w = wide(&root);
+                let named = fs::GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 262, null_mut(), null_mut(), null_mut(), null_mut(), 0) != 0;
+                let sized = fs::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut total, null_mut()) != 0;
+                let mut a = all.lock().unwrap();
+                let label = unwide(&name);
+                if named && !label.is_empty() { a[i].name = format!("{label} ({})", &root[..2]) }
+                if sized { a[i].size = total; a[i].free = Some(free) }
+                port.send(Msg::Drives(a.clone()));
+            });
+        }
+    });
+}
+pub fn removable(path: &str) -> bool { unsafe { path.as_bytes().get(1) == Some(&b':') && matches!(fs::GetDriveTypeW(wide(&path[..3.min(path.len())]).as_ptr()), 2 | 5) } }
+
+/// Tells when anything in a folder changes, until dropped.
+pub struct Watch { stop: Arc<AtomicIsize> }
+impl Watch {
+    pub fn new(port: Port, path: String) -> Watch {
+        use windows_sys::Win32::System::Threading::*;
+        let ev = unsafe { CreateEventW(null(), 1, 0, null()) } as isize;
+        let stop = Arc::new(AtomicIsize::new(ev));
+        spawn(move || unsafe {
+            // An open watch keeps a USB stick from being ejected, so those refresh when the window gets the focus.
+            let h = if removable(&path) { windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE } else {
+                fs::FindFirstChangeNotificationW(wide(&long(&path)).as_ptr(), 0, fs::FILE_NOTIFY_CHANGE_FILE_NAME | fs::FILE_NOTIFY_CHANGE_DIR_NAME | fs::FILE_NOTIFY_CHANGE_SIZE | fs::FILE_NOTIFY_CHANGE_LAST_WRITE | fs::FILE_NOTIFY_CHANGE_ATTRIBUTES)
+            };
+            if h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                while WaitForMultipleObjects(2, [ev as _, h].as_ptr(), 0, INFINITE) == 1 {
+                    if !port.send(Msg::Changed(path.clone())) { break }
+                    // A folder that changes all the time is reported a few times a second at most.
+                    if WaitForSingleObject(ev as _, 200) == 0 || fs::FindNextChangeNotification(h) == 0 { break }
+                }
+                fs::FindCloseChangeNotification(h);
+            } else { WaitForSingleObject(ev as _, INFINITE); }
+            windows_sys::Win32::Foundation::CloseHandle(ev as _);
+        });
+        Watch { stop }
+    }
+}
+impl Drop for Watch { fn drop(&mut self) { unsafe { windows_sys::Win32::System::Threading::SetEvent(self.stop.swap(0, SeqCst) as _); } } }
+
+// Icons
+
+/// Most files share the icon of their type. Programs, shortcuts, pictures and special folders have their own.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum IconKey { Folder, Ext(String), Own(String, u64), Thumb(String, u64) }
+
+const PICTURES: [&str; 26] = ["jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "heic", "avif", "jfif", "svg", "mp4", "mkv", "mov", "avi", "webm", "wmv", "m4v", "pdf", "psd", "dng", "cr2", "nef", "arw", "ico"];
+pub fn icon_key(e: &Entry, full: &str, thumbs: bool) -> IconKey {
+    if e.is_dir() {
+        // Windows marks folders that carry an icon of their own as read-only or system.
+        if is_root(full) || e.full.is_some() && e.key.is_empty() || (e.attr & (fs::FILE_ATTRIBUTE_READONLY | fs::FILE_ATTRIBUTE_SYSTEM) != 0 && !e.away()) { return IconKey::Own(full.into(), e.time) }
+        return IconKey::Folder;
+    }
+    let x = e.ext();
+    if e.away() { return IconKey::Ext(x) }
+    if thumbs && PICTURES.contains(&x.as_str()) { return IconKey::Thumb(full.into(), e.time) }
+    if ["exe", "lnk", "ico", "url", "msi", "scr", "cur", "appref-ms"].contains(&x.as_str()) { return IconKey::Own(full.into(), e.time) }
+    IconKey::Ext(x)
+}
+
+fn type_icon(ext: Option<&str>, size: i32) -> Option<Image> {
+    unsafe {
+        let (name, attr) = match ext { None => ("folder".to_string(), fs::FILE_ATTRIBUTE_DIRECTORY), Some(x) => (format!("file.{x}"), fs::FILE_ATTRIBUTE_NORMAL) };
+        let mut i: SHFILEINFOW = zeroed();
+        let w = wide(&name);
+        if SHGetFileInfoW(PCWSTR(w.as_ptr()), windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attr), Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) == 0 { return None }
+        let get = |list: i32, n: i32| -> Option<Image> {
+            let l: IImageList = SHGetImageList(list).ok()?;
+            let ic = l.GetIcon(i.iIcon, 1).ok()?;
+            let im = Image::from_hicon(ic.0 as _, n);
+            let _ = wm::DestroyIcon(ic);
+            im
+        };
+        // 4 is 256 px, 2 is 48 px, 0 is 32 px. Types without large artwork come as a small icon in an empty square.
+        get(4, 256).filter(|m| m.fills()).map(|m| m.shrink(size)).or_else(|| if size > 32 { get(2, 48) } else { get(0, 32) }.map(|m| if m.w > size { m.shrink(size) } else { m }))
+    }
+}
+fn type_name(ext: &str) -> String {
+    unsafe {
+        let mut i: SHFILEINFOW = zeroed();
+        let w = wide(&if ext.is_empty() { "file".into() } else { format!("file.{ext}") });
+        SHGetFileInfoW(PCWSTR(w.as_ptr()), windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL, Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
+        unwide(&i.szTypeName)
+    }
+}
+fn thumb(path: &str, size: i32) -> Option<Image> {
+    unsafe {
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None).ok()?;
+        let b = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT).ok()?;
+        let im = Image::from_hbitmap(b.0 as _);
+        let _ = DeleteObject(b.into());
+        im.map(|m| if m.w > size || m.h > size { m.shrink(size) } else { m })
+    }
+}
+
+/// Icon workers. The window replaces the whole list on every draw, so whatever scrolled away is not loaded for nothing.
+#[derive(Clone)]
+pub struct Icons { q: Arc<(Mutex<Vec<(IconKey, i32)>>, Condvar)> }
+impl Icons {
+    pub fn new(port: Port) -> Icons {
+        let q: Arc<(Mutex<Vec<(IconKey, i32)>>, Condvar)> = Arc::default();
+        // The first one only does icons by type, so a picture that takes ages never holds those up.
+        for n in 0..4 {
+            let (q, port) = (q.clone(), port.clone());
+            spawn(move || loop {
+                let quick = |k: &IconKey| matches!(k, IconKey::Folder | IconKey::Ext(_));
+                let (key, size) = {
+                    let mut g = q.0.lock().unwrap();
+                    loop {
+                        if let Some(i) = g.iter().position(|r| n > 0 || quick(&r.0)) { break g.remove(i) }
+                        g = q.1.wait(g).unwrap();
+                    }
+                };
+                let image = match &key {
+                    IconKey::Folder => type_icon(None, size),
+                    IconKey::Ext(x) => { if !port.send(Msg::TypeName { ext: x.clone(), name: type_name(x) }) { return } type_icon(Some(x), size) }
+                    IconKey::Own(p, _) => crate::com::icon(p, size),
+                    IconKey::Thumb(p, _) => thumb(p, size).or_else(|| type_icon(Some(&ext_of(p).to_lowercase()), size)),
+                };
+                if !port.send(Msg::Icon { key, size, image }) { return }
+            });
+        }
+        Icons { q }
+    }
+    pub fn want(&self, v: Vec<(IconKey, i32)>) { *self.q.0.lock().unwrap() = v; self.q.1.notify_all() }
+    /// Takes back what no worker has started on.
+    pub fn waiting(&self) -> Vec<(IconKey, i32)> { std::mem::take(&mut *self.q.0.lock().unwrap()) }
+}
+
+// File actions. Windows does the work, with its own progress, conflict and permission windows.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    Copy(Vec<String>, String),
+    Move(Vec<String>, String),
+    Recycle(Vec<String>),
+    /// Deletes for good. Windows always asks first.
+    Erase(Vec<String>),
+    Rename(String, String),
+    /// Puts things back: from where they are now, to where they were.
+    Back(Vec<(String, String)>),
+}
+/// How to take back the last action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Undo { pub what: String, pub job: Job }
+#[derive(Debug, Default)]
+pub struct Outcome { pub made: Vec<String>, pub undo: Option<Undo>, pub err: Option<String>, pub undid: bool }
+
+/// Opens a path as a shell item and makes sure Windows understood it literally. It drops trailing dots and
+/// spaces, and an action on the file that is left would hit the wrong one.
+fn item(path: &str) -> Result<IShellItem, String> {
+    unsafe {
+        let i: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None).map_err(|e| format!("{}: {}", leaf(path), e.message().trim()))?;
+        let back = item_path(&i).unwrap_or_default();
+        if !same(&back, path) { return Err(format!("Windows cannot handle the name \"{}\" safely.", leaf(path))) }
+        Ok(i)
+    }
+}
+fn item_path(i: &IShellItem) -> Option<String> { unsafe { let p = i.GetDisplayName(SIGDN_FILESYSPATH).ok()?; let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s } }
+fn there(p: &str) -> bool { unsafe { fs::GetFileAttributesW(wide(&long(p)).as_ptr()) != fs::INVALID_FILE_ATTRIBUTES } }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Did { Copy, Move, Delete, Rename }
+type Record = Rc<RefCell<Vec<(Did, String, Option<String>)>>>;
+/// Writes down what really happened, for undo and to select the results.
+#[implement(IFileOperationProgressSink)]
+struct Sink { log: Record }
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for Sink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
+    fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> { Ok(()) }
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostRenameItem(&self, _: u32, i: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, new: Ref<IShellItem>) -> windows::core::Result<()> { self.note(Did::Rename, i, hr, new) }
+    fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostMoveItem(&self, _: u32, i: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, new: Ref<IShellItem>) -> windows::core::Result<()> { self.note(Did::Move, i, hr, new) }
+    fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostCopyItem(&self, _: u32, i: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, new: Ref<IShellItem>) -> windows::core::Result<()> { self.note(Did::Copy, i, hr, new) }
+    fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn PostDeleteItem(&self, _: u32, i: Ref<IShellItem>, hr: HRESULT, new: Ref<IShellItem>) -> windows::core::Result<()> { self.note(Did::Delete, i, hr, new) }
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> { Ok(()) }
+    fn ResetTimer(&self) -> windows::core::Result<()> { Ok(()) }
+    fn PauseTimer(&self) -> windows::core::Result<()> { Ok(()) }
+    fn ResumeTimer(&self) -> windows::core::Result<()> { Ok(()) }
+}
+impl Sink_Impl {
+    fn note(&self, d: Did, i: Ref<IShellItem>, hr: HRESULT, new: Ref<IShellItem>) -> windows::core::Result<()> {
+        if hr.is_ok() { if let Some(p) = i.as_ref().and_then(item_path) { self.log.borrow_mut().push((d, p, new.as_ref().and_then(item_path))) } }
+        Ok(())
+    }
+}
+
+fn plural(n: usize) -> String { if n == 1 { "1 item".into() } else { format!("{n} items") } }
+
+/// Runs one action and waits for it. `silent` answers no questions and shows no windows; only tests use it.
+pub fn act(h: H, job: &Job, silent: bool) -> Outcome {
+    let mut out = Outcome::default();
+    let log: Record = Default::default();
+    // What was in the way before. Those are merged or replaced, and taking that back would drag older files along.
+    let mut old: Vec<String> = vec![];
+    let r = (|| -> Result<bool, String> { unsafe {
+        let say = |e: windows::core::Error| e.message().trim().to_string();
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(say)?;
+        let mut flags = FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0;
+        if silent { flags |= FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0 } else if h != 0 { let _ = op.SetOwnerWindow(hwnd(h)); }
+        let target = |dst: &str| item(dst);
+        match job {
+            Job::Copy(src, dst) | Job::Move(src, dst) => {
+                let to = target(dst)?;
+                let copy = matches!(job, Job::Copy(..));
+                if src.iter().any(|s| within(dst, s)) { return Err("A folder cannot go inside itself.".into()) }
+                let here = src.iter().all(|s| same(&parent(s), dst));
+                if here && !copy { return Ok(false) }
+                if here { flags |= FOF_RENAMEONCOLLISION.0 }
+                for s in src {
+                    let i = item(s)?;
+                    let there_now = join(dst, &leaf(s));
+                    if !here && there(&there_now) { old.push(there_now) }
+                    if copy { op.CopyItem(&i, &to, PCWSTR::null(), None) } else { op.MoveItem(&i, &to, PCWSTR::null(), None) }.map_err(say)?;
+                }
+            }
+            Job::Recycle(v) | Job::Erase(v) => {
+                // Where there is no Recycle Bin, Windows asks before anything is gone for good.
+                if matches!(job, Job::Recycle(_)) { flags |= FOF_WANTNUKEWARNING.0 | FOFX_RECYCLEONDELETE.0 } else { flags &= !FOF_ALLOWUNDO.0 }
+                for p in v {
+                    if is_root(p) { return Err("A whole drive cannot be deleted here.".into()) }
+                    op.DeleteItem(&item(p)?, None).map_err(say)?;
+                }
+            }
+            Job::Rename(p, new) => {
+                if let Some(e) = bad_name(new) { return Err(e.into()) }
+                if is_root(p) { return Err("A drive cannot be renamed here.".into()) }
+                let to = join(&parent(p), new);
+                // Changing only upper and lower case is not a collision.
+                if there(&to) && !same(&to, p) { return Err(format!("There already is something called \"{new}\" here.")) }
+                let w = wide(new);
+                op.RenameItem(&item(p)?, PCWSTR(w.as_ptr()), None).map_err(say)?;
+            }
+            Job::Back(v) => {
+                for (from, to) in v {
+                    if there(to) { return Err(format!("Not undone: there is something else called \"{}\" now.", leaf(to))) }
+                    let w = wide(&leaf(to));
+                    op.MoveItem(&item(from)?, &target(&parent(to))?, PCWSTR(w.as_ptr()), None).map_err(say)?;
+                }
+            }
+        }
+        op.SetOperationFlags(FILEOPERATION_FLAGS(flags)).map_err(say)?;
+        let sink: IFileOperationProgressSink = Sink { log: log.clone() }.into();
+        let cookie = op.Advise(&sink).map_err(say)?;
+        let r = op.PerformOperations();
+        let _ = op.Unadvise(cookie);
+        let stopped = op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool());
+        // Windows has already shown what went wrong, or the person pressed Cancel.
+        if stopped { return Ok(true) }
+        r.map(|_| false).map_err(say)
+    } })();
+    if let Err(e) = r { out.err = Some(e) }
+    let log = log.borrow();
+    let top = |v: &[String], p: &str| v.iter().any(|s| same(s, p));
+    match job {
+        Job::Copy(src, _) | Job::Move(src, _) => {
+            // Windows reports every file inside a folder too. Only what was asked for counts.
+            let done: Vec<(String, String)> = log.iter().filter(|l| l.0 != Did::Delete && top(src, &l.1)).filter_map(|l| Some((l.1.clone(), l.2.clone()?))).collect();
+            out.made = done.iter().map(|d| d.1.clone()).collect();
+            let fresh: Vec<(String, String)> = done.into_iter().filter(|d| !top(&old, &d.1)).collect();
+            if !fresh.is_empty() {
+                out.undo = Some(match job {
+                    Job::Copy(..) => Undo { what: format!("copying {}", plural(fresh.len())), job: Job::Recycle(fresh.into_iter().map(|f| f.1).collect()) },
+                    _ => Undo { what: format!("moving {}", plural(fresh.len())), job: Job::Back(fresh.into_iter().filter(|f| !there(&f.0)).map(|f| (f.1, f.0)).collect()) },
+                });
+            }
+        }
+        Job::Recycle(src) => {
+            let v: Vec<(String, String)> = log.iter().filter(|l| l.0 == Did::Delete && top(src, &l.1)).filter_map(|l| Some((l.2.clone()?, l.1.clone()))).collect();
+            if !v.is_empty() { out.undo = Some(Undo { what: format!("deleting {}", plural(v.len())), job: Job::Back(v) }) }
+        }
+        Job::Erase(_) => {}
+        Job::Rename(p, new) => if log.iter().any(|l| l.0 == Did::Rename) {
+            let now = join(&parent(p), new);
+            out.undo = Some(Undo { what: "renaming".into(), job: Job::Rename(now.clone(), leaf(p)) });
+            out.made = vec![now];
+        },
+        Job::Back(v) => for (from, to) in v {
+            if !there(to) || there(from) { continue }
+            out.made.push(to.clone());
+            // The Recycle Bin keeps a note next to each file about where it came from. That one is out of date now.
+            if let Some(i) = from.rfind("\\$R").filter(|_| from.to_lowercase().contains("\\$recycle.bin\\")) {
+                let note = format!("{}\\$I{}", &from[..i], &from[i + 3..]);
+                if !note[i + 1..].contains('\\') { let _ = std::fs::remove_file(note); }
+            }
+        },
+    }
+    out.undo = out.undo.filter(|u| !matches!(&u.job, Job::Back(v) if v.is_empty()));
+    out
+}
+
+/// Starts an action in the background. `undid` marks one that takes another back.
+pub fn start(port: Port, job: Job, undid: bool) -> Arc<AtomicBool> {
+    let done = Arc::new(AtomicBool::new(false));
+    let (d, w) = (done.clone(), Working::new());
+    spawn(move || {
+        let mut o = act(port.h, &job, false);
+        o.undid = undid;
+        if undid { o.undo = None }
+        drop(w);
+        d.store(true, SeqCst);
+        port.send(Msg::Done(o));
+    });
+    done
+}
+
+/// Makes a folder or an empty file with a free name. Never touches something that is already there.
+pub fn create(dir: &str, base: &str, folder: bool) -> Result<String, String> {
+    let (stem, ext) = if folder { (base, String::new()) } else { let x = ext_of(base); (&base[..base.len() - x.len() - 1], format!(".{x}")) };
+    for n in 1..1000 {
+        let name = if n == 1 { base.to_string() } else { format!("{stem} ({n}){ext}") };
+        let p = long(&join(dir, &name));
+        let r = if folder { std::fs::create_dir(&p) } else { std::fs::OpenOptions::new().write(true).create_new(true).open(&p).map(|_| ()) };
+        match r {
+            Ok(_) => return Ok(name),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(why(e.raw_os_error().unwrap_or(0) as u32).replace("open this folder", "add anything here")),
+        }
+    }
+    Err("Too many items with that name.".into())
+}
+
+/// Opens files with their own programs, and folders or links to folders in Plume.
+pub fn open(port: Port, paths: Vec<String>, verb: &'static str) {
+    let w = Working::new();
+    spawn(move || unsafe {
+        let _w = w;
+        for p in paths {
+            if verb.is_empty() && ext_of(&p).eq_ignore_ascii_case("lnk") {
+                if let Some(t) = crate::com::lnk_target(&p).filter(|t| std::path::Path::new(t).is_dir()) { port.send(Msg::Go { path: t, tab: false }); continue }
+            }
+            let (f, d, v) = (wide(&p), wide(&parent(&p)), wide(verb));
+            let mut x: SHELLEXECUTEINFOW = zeroed();
+            x.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+            x.fMask = SEE_MASK_NOASYNC | if verb == "openas" { SEE_MASK_INVOKEIDLIST } else { 0 };
+            x.hwnd = hwnd(port.h);
+            x.lpFile = PCWSTR(f.as_ptr());
+            x.lpDirectory = PCWSTR(d.as_ptr());
+            if !verb.is_empty() { x.lpVerb = PCWSTR(v.as_ptr()) }
+            x.nShow = 1;
+            if ShellExecuteExW(&mut x).is_err() { let e = windows_sys::Win32::Foundation::GetLastError(); if e != 1223 { port.send(Msg::Note(format!("{} did not open: {}", leaf(&p), why(e)))); } }
+        }
+    });
+}
+
+/// Runs a command that Windows wants to finish on its own thread, with a message loop.
+fn pump(mut until: impl FnMut() -> bool) {
+    unsafe {
+        let mut m = zeroed();
+        while !until() {
+            wm::MsgWaitForMultipleObjectsEx(None, 30, windows::Win32::UI::WindowsAndMessaging::QS_ALLINPUT, wm::MWMO_INPUTAVAILABLE);
+            while wm::PeekMessageW(&mut m, None, 0, 0, wm::PM_REMOVE).as_bool() { let _ = wm::TranslateMessage(&m); wm::DispatchMessageW(&m); }
+        }
+    }
+}
+
+// Clipboard and drag and drop
+
+/// A shell data object for these paths: what Windows programs expect to be dropped or pasted.
+fn data_object(paths: &[String]) -> Result<IDataObject, String> {
+    unsafe {
+        let mut ids: Vec<*const ITEMIDLIST> = vec![];
+        let mut err = None;
+        for p in paths { match item(p).and_then(|i| SHGetIDListFromObject(&i).map_err(|e| e.message())) { Ok(i) => ids.push(i), Err(e) => { err = Some(e); break } } }
+        let r = if let Some(e) = err { Err(e) } else { SHCreateShellItemArrayFromIDLists(&ids).and_then(|a| a.BindToHandler(None, &BHID_DataObject)).map_err(|e| e.message()) };
+        for i in ids { CoTaskMemFree(Some(i as _)) }
+        r
+    }
+}
+fn format_id(name: PCWSTR) -> u16 { unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(name) as u16 } }
+fn set_number(d: &IDataObject, format: PCWSTR, v: u32) {
+    unsafe {
+        let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, 4) else { return };
+        *(GlobalLock(g) as *mut u32) = v;
+        let _ = GlobalUnlock(g);
+        let f = FORMATETC { cfFormat: format_id(format), ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        let m = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: g }, pUnkForRelease: ManuallyDrop::new(None) };
+        if d.SetData(&f, &m, true).is_err() { let _ = windows::Win32::Foundation::GlobalFree(Some(g)); }
+    }
+}
+fn get_number(d: &IDataObject, format: PCWSTR) -> Option<u32> {
+    unsafe {
+        let f = FORMATETC { cfFormat: format_id(format), ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        let mut m = d.GetData(&f).ok()?;
+        let g: HGLOBAL = m.u.hGlobal;
+        let p = GlobalLock(g) as *const u32;
+        let v = (!p.is_null() && GlobalSize(g) >= 4).then(|| *p);
+        let _ = GlobalUnlock(g);
+        ReleaseStgMedium(&mut m);
+        v
+    }
+}
+fn files_in(d: &IDataObject) -> Vec<String> {
+    unsafe {
+        let f = FORMATETC { cfFormat: CF_HDROP.0, ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        let Ok(mut m) = d.GetData(&f) else { return vec![] };
+        let hd = HDROP(m.u.hGlobal.0);
+        let n = DragQueryFileW(hd, u32::MAX, None);
+        let v = (0..n).map(|i| { let mut b = vec![0u16; DragQueryFileW(hd, i, None) as usize + 1]; DragQueryFileW(hd, i, Some(&mut b)); unwide(&b) }).collect();
+        ReleaseStgMedium(&mut m);
+        v
+    }
+}
+
+/// Copies or cuts files. Nothing moves until they are pasted somewhere.
+pub fn clip(paths: &[String], cut: bool) -> Result<(), String> {
+    let d = data_object(paths)?;
+    set_number(&d, CFSTR_PREFERREDDROPEFFECT, if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0 });
+    unsafe { OleSetClipboard(&d).map_err(|e| e.message()) }
+}
+/// Hands the clipboard to Windows, so it outlives this window.
+pub fn clip_keep() { unsafe { let _ = OleFlushClipboard(); } }
+pub enum Clip { Nothing, Files(Vec<String>, bool), Other }
+pub fn clipboard() -> Clip {
+    unsafe {
+        let Ok(d) = OleGetClipboard() else { return Clip::Nothing };
+        let v = files_in(&d);
+        if !v.is_empty() { return Clip::Files(v, get_number(&d, CFSTR_PREFERREDDROPEFFECT).is_some_and(|e| e & DROPEFFECT_MOVE.0 != 0 && e & DROPEFFECT_COPY.0 == 0)) }
+        let f = FORMATETC { cfFormat: format_id(CFSTR_FILEDESCRIPTORW), ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        if d.QueryGetData(&f).is_ok() { Clip::Other } else { Clip::Nothing }
+    }
+}
+/// Cheap enough to ask on every menu.
+pub fn can_paste() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() || IsClipboardFormatAvailable(format_id(CFSTR_FILEDESCRIPTORW) as u32).is_ok() }
+}
+/// After a cut was pasted, the clipboard points at files that are gone.
+pub fn clip_clear() { unsafe { let _ = OleSetClipboard(None); } }
+pub fn text_get() -> String {
+    unsafe {
+        let Ok(d) = OleGetClipboard() else { return String::new() };
+        let f = FORMATETC { cfFormat: CF_UNICODETEXT.0, ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        let Ok(mut m) = d.GetData(&f) else { return String::new() };
+        let g: HGLOBAL = m.u.hGlobal;
+        let p = GlobalLock(g) as *const u16;
+        let s = if p.is_null() { String::new() } else { unwide(std::slice::from_raw_parts(p, (GlobalSize(g) / 2).min(32_768))) };
+        let _ = GlobalUnlock(g);
+        ReleaseStgMedium(&mut m);
+        s
+    }
+}
+pub fn text_set(h: H, s: &str) {
+    use windows::Win32::System::DataExchange::*;
+    unsafe {
+        if OpenClipboard(Some(hwnd(h))).is_err() { return }
+        let _ = EmptyClipboard();
+        let w = wide(s);
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
+            let p = GlobalLock(g) as *mut u16;
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            let _ = GlobalUnlock(g);
+            if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(windows::Win32::Foundation::HANDLE(g.0))).is_err() { let _ = windows::Win32::Foundation::GlobalFree(Some(g)); }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+pub const COPY: u32 = 1;
+pub const MOVE: u32 = 2;
+/// What the window says about a drag above it.
+pub trait DropHost {
+    /// The folder under the pointer, if something can land there. `None` leaves the drag.
+    fn over(&self, at: Option<(i32, i32)>, files: &[String], keys: u32) -> Option<(String, u32)>;
+    fn dropped(&self, files: Vec<String>, to: String, effect: u32) -> Option<Arc<AtomicBool>>;
+}
+#[implement(IDropTarget)]
+struct Target { host: Box<dyn DropHost>, files: RefCell<Vec<String>>, foreign: Cell<bool>, helper: Option<IDropTargetHelper>, h: H }
+#[allow(non_snake_case)]
+impl IDropTarget_Impl for Target_Impl {
+    fn DragEnter(&self, d: Ref<IDataObject>, k: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let v = d.as_ref().map(files_in).unwrap_or_default();
+        let other = v.is_empty() && d.as_ref().is_some_and(|d| unsafe { d.QueryGetData(&FORMATETC { cfFormat: format_id(CFSTR_FILEDESCRIPTORW), ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }).is_ok() });
+        self.foreign.set(other);
+        *self.files.borrow_mut() = v;
+        let ef = self.effect(k, p, e);
+        if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) { unsafe { let _ = h.DragEnter(hwnd(self.h), d, &POINT { x: p.x, y: p.y }, ef); } }
+        Ok(())
+    }
+    fn DragOver(&self, k: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let ef = self.effect(k, p, e);
+        if let Some(h) = &self.helper { unsafe { let _ = h.DragOver(&POINT { x: p.x, y: p.y }, ef); } }
+        Ok(())
+    }
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        self.host.over(None, &[], 0);
+        if let Some(h) = &self.helper { unsafe { let _ = h.DragLeave(); } }
+        Ok(())
+    }
+    fn Drop(&self, d: Ref<IDataObject>, k: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
+        unsafe {
+            let ok = *e;
+            let files = std::mem::take(&mut *self.files.borrow_mut());
+            let to = self.pick(&files, k, p, ok);
+            if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) { let _ = h.Drop(d, &POINT { x: p.x, y: p.y }, DROPEFFECT(to.as_ref().map_or(0, |t| t.1))); }
+            self.host.over(None, &[], 0);
+            // "None" tells the source that there is nothing left for it to do. After "Move" it would delete its files, while they may still be on their way.
+            *e = DROPEFFECT_NONE;
+            let (Some((dir, effect)), Some(d)) = (to, d.as_ref()) else { return Ok(()) };
+            if self.foreign.get() {
+                // Mail attachments and files inside archives: Windows knows how to unpack those into a folder.
+                if let Ok(t) = item(&dir).and_then(|i| { let r: windows::core::Result<IDropTarget> = i.BindToHandler(None, &BHID_SFUIObject); r.map_err(|e| e.message()) }) {
+                    let mut ef = DROPEFFECT_COPY;
+                    if t.DragEnter(d, k, *p, &mut ef).is_ok() { ef = DROPEFFECT_COPY; let _ = t.Drop(d, k, *p, &mut ef); }
+                }
+                return Ok(());
+            }
+            if effect == MOVE { set_number(d, CFSTR_PERFORMEDDROPEFFECT, 0); set_number(d, CFSTR_LOGICALPERFORMEDDROPEFFECT, MOVE) }
+            // Archive programs unpack to a temporary folder and clear it as soon as this returns, so those wait here.
+            let tmp = std::env::temp_dir().to_string_lossy().trim_end_matches('\\').to_string();
+            let brief = files.iter().any(|f| within(f, &tmp));
+            if let Some(done) = self.host.dropped(files, dir, effect) { if brief { pump(|| done.load(SeqCst)) } }
+            Ok(())
+        }
+    }
+}
+impl Target_Impl {
+    fn pick(&self, files: &[String], k: MODIFIERKEYS_FLAGS, p: &POINTL, allowed: DROPEFFECT) -> Option<(String, u32)> {
+        if files.is_empty() && !self.foreign.get() { return None }
+        let (dir, mut ef) = self.host.over(Some((p.x, p.y)), files, k.0)?;
+        if self.foreign.get() { ef = COPY }
+        // Take the other way when the source does not allow this one.
+        if allowed.0 & ef == 0 { ef = COPY }
+        (allowed.0 & ef != 0).then_some((dir, ef))
+    }
+    fn effect(&self, k: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> DROPEFFECT {
+        let r = DROPEFFECT(self.pick(&self.files.borrow(), k, p, unsafe { *e }).map_or(0, |t| t.1));
+        unsafe { *e = r }
+        r
+    }
+}
+pub fn accept_drops(h: H, host: Box<dyn DropHost>) {
+    unsafe {
+        let helper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
+        let t: IDropTarget = Target { host, files: Default::default(), foreign: Cell::new(false), helper, h }.into();
+        let _ = RegisterDragDrop(hwnd(h), &t);
+    }
+}
+/// Drags files out of the window. Returns when the button is up. The files themselves are never touched here.
+pub fn drag(h: H, paths: &[String]) -> Result<(), String> {
+    unsafe {
+        let d = data_object(paths)?;
+        match SHDoDragDrop(Some(hwnd(h)), &d, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK) { Ok(_) => Ok(()), Err(e) if e.code() == DRAGDROP_S_CANCEL => Ok(()), Err(e) => Err(e.message()) }
+    }
+}
+
+// The Windows right-click menu, with whatever other programs have added to it
+
+thread_local! { static MENU: RefCell<Option<IContextMenu>> = const { RefCell::new(None) }; }
+unsafe extern "system" fn menu_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if matches!(m, wm::WM_INITMENUPOPUP | wm::WM_DRAWITEM | wm::WM_MEASUREITEM | wm::WM_MENUCHAR) {
+        if let Some(c) = MENU.with(|c| c.borrow().clone()) {
+            if let Ok(c) = c.cast::<IContextMenu3>() { let mut r = LRESULT(0); if c.HandleMenuMsg2(m, w, l, Some(&mut r)).is_ok() { return if m == wm::WM_MENUCHAR { r } else { LRESULT((m != wm::WM_INITMENUPOPUP) as isize) } } }
+            else if let Ok(c) = c.cast::<IContextMenu2>() { if c.HandleMenuMsg(m, w, l).is_ok() { return LRESULT((m != wm::WM_INITMENUPOPUP) as isize) } }
+        }
+    }
+    wm::DefWindowProcW(h, m, w, l)
+}
+/// Makes Windows' own menus follow the dark look. Not documented, so it does nothing where it is missing.
+pub fn dark_menus(dark: bool) {
+    use windows_sys::Win32::System::LibraryLoader::*;
+    unsafe {
+        let u = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if u.is_null() { return }
+        if let (Some(mode), Some(flush)) = (GetProcAddress(u, 135 as _), GetProcAddress(u, 136 as _)) {
+            let mode: extern "system" fn(i32) -> i32 = std::mem::transmute(mode);
+            let flush: extern "system" fn() = std::mem::transmute(flush);
+            mode(if dark { 2 } else { 3 });
+            flush();
+        }
+    }
+}
+
+/// Shows the Windows menu for these items, or for the folder's empty space. Runs beside the window, so a slow add-on cannot freeze it.
+pub fn windows_menu(port: Port, dir: String, paths: Vec<String>, at: (i32, i32), extended: bool) {
+    let w = Working::new();
+    spawn(move || unsafe {
+        let _w = w;
+        let r = (|| -> Result<(), String> {
+            let say = |e: windows::core::Error| e.message().trim().to_string();
+            let name = wide("PlumeShellMenu");
+            let wc = wm::WNDCLASSW { lpfnWndProc: Some(menu_proc), lpszClassName: PCWSTR(name.as_ptr()), ..Default::default() };
+            wm::RegisterClassW(&wc);
+            let own = wm::CreateWindowExW(wm::WS_EX_TOOLWINDOW, PCWSTR(name.as_ptr()), PCWSTR::null(), wm::WS_POPUP, at.0, at.1, 0, 0, Some(hwnd(port.h)), None, None, None).map_err(say)?;
+            let cm: IContextMenu = if paths.is_empty() {
+                let f: IShellFolder = item(&dir)?.BindToHandler(None, &BHID_SFObject).map_err(say)?;
+                f.CreateViewObject(own).map_err(say)?
+            } else {
+                let mut ids: Vec<*const ITEMIDLIST> = vec![];
+                for p in &paths { ids.push(SHGetIDListFromObject(&item(p)?).map_err(say)?) }
+                let a = SHCreateShellItemArrayFromIDLists(&ids);
+                for i in ids { CoTaskMemFree(Some(i as _)) }
+                a.map_err(say)?.BindToHandler(None, &BHID_SFUIObject).map_err(say)?
+            };
+            let menu = wm::CreatePopupMenu().map_err(say)?;
+            cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL | CMF_CANRENAME | if extended { CMF_EXTENDEDVERBS } else { 0 }).ok().map_err(say)?;
+            MENU.with(|m| *m.borrow_mut() = Some(cm.clone()));
+            let _ = wm::SetForegroundWindow(own);
+            let id = wm::TrackPopupMenuEx(menu, (wm::TPM_RETURNCMD | wm::TPM_RIGHTBUTTON).0, at.0, at.1, own, None).0;
+            if id > 0 {
+                let mut b = [0u16; 128];
+                let _ = cm.GetCommandString(id as usize - 1, GCS_VERBW, None, windows::core::PSTR(b.as_mut_ptr() as _), 128);
+                let verb = unwide(&b).to_lowercase();
+                if ["rename", "delete", "cut", "copy", "paste"].contains(&verb.as_str()) { port.send(Msg::Verb(verb)); }
+                else {
+                    // Some commands go on after this returns. They hold a reference to the thread for as long as they need it.
+                    let count = Box::leak(Box::new(0i32));
+                    let mut hold = None;
+                    if SHCreateThreadRef(count, &mut hold).is_ok() { let _ = SHSetThreadRef(hold.as_ref()); }
+                    let v = PCSTR((id as usize - 1) as *const u8);
+                    let d = std::ffi::CString::new(dir.as_str()).unwrap_or_default();
+                    let dw = wide(&dir);
+                    let i = CMINVOKECOMMANDINFOEX { cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32, fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE, hwnd: own, lpVerb: v, lpVerbW: PCWSTR((id as usize - 1) as *const u16), lpDirectory: PCSTR(d.as_ptr() as _), lpDirectoryW: PCWSTR(dw.as_ptr()), nShow: 1, ptInvoke: POINT { x: at.0, y: at.1 }, ..Default::default() };
+                    let r = cm.InvokeCommand(&i as *const _ as *const CMINVOKECOMMANDINFO);
+                    drop(hold.take());
+                    let _ = SHSetThreadRef(None);
+                    let c = std::sync::atomic::AtomicI32::from_ptr(count);
+                    let t = Instant::now();
+                    pump(|| t.elapsed() > Duration::from_millis(300) && c.load(SeqCst) <= 0);
+                    if let Err(e) = r { if !matches!(e.code().0 as u32, 0x800704C7 | 0x80270000) { port.send(Msg::Note(say(e))); } }
+                }
+            }
+            MENU.with(|m| *m.borrow_mut() = None);
+            let _ = wm::DestroyMenu(menu);
+            let _ = wm::DestroyWindow(own);
+            Ok(())
+        })();
+        if let Err(e) = r { port.send(Msg::Note(e)); }
+    });
+}
+/// Runs one command of the Windows menu by name, such as pasting something only Windows understands.
+pub fn verb(port: Port, dir: String, verb: &'static str) {
+    let w = Working::new();
+    spawn(move || unsafe {
+        let _w = w;
+        let run = || -> windows::core::Result<()> {
+            let i: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(&dir).as_ptr()), None)?;
+            let f: IShellFolder = i.BindToHandler(None, &BHID_SFObject)?;
+            let cm: IContextMenu = f.CreateViewObject(hwnd(port.h))?;
+            let menu = wm::CreatePopupMenu()?;
+            let _ = cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL);
+            let v = std::ffi::CString::new(verb).unwrap_or_default();
+            let c = CMINVOKECOMMANDINFO { cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32, hwnd: hwnd(port.h), lpVerb: PCSTR(v.as_ptr() as _), nShow: 1, ..Default::default() };
+            let r = cm.InvokeCommand(&c);
+            let _ = wm::DestroyMenu(menu);
+            r
+        };
+        if let Err(e) = run() { port.send(Msg::Note(e.message())); }
+    });
+}
+/// The Windows properties window. It lives on this thread, which stays until it is closed.
+pub fn properties(port: Port, paths: Vec<String>) {
+    spawn(move || unsafe {
+        let r = data_object(&paths).and_then(|d| SHMultiFileProperties(&d, 0).map_err(|e| e.message()));
+        if let Err(e) = r { port.send(Msg::Note(e)); }
+    });
+}
+
+/// Small cache of finished icons with a size limit. The oldest go first.
+#[derive(Default)]
+pub struct IconCache { map: HashMap<(IconKey, i32), (Option<Image>, u64)>, bytes: usize, tick: u64 }
+impl IconCache {
+    pub fn get(&mut self, k: &(IconKey, i32)) -> Option<&Option<Image>> { self.tick += 1; let t = self.tick; self.map.get_mut(k).map(|e| { e.1 = t; &e.0 }) }
+    pub fn put(&mut self, k: (IconKey, i32), im: Option<Image>, limit: usize) {
+        self.tick += 1;
+        let size = |i: &Option<Image>| i.as_ref().map_or(64, |m| m.px.len() * 4 + 64);
+        self.bytes += size(&im);
+        if let Some(o) = self.map.insert(k, (im, self.tick)) { self.bytes -= size(&o.0) }
+        if self.bytes > limit {
+            let mut v: Vec<(u64, (IconKey, i32))> = self.map.iter().map(|(k, e)| (e.1, k.clone())).collect();
+            v.sort_by_key(|e| e.0);
+            // Half at once, so this does not run for every new picture. The newest always stay.
+            for (_, k) in v.into_iter().rev().skip(8).collect::<Vec<_>>().into_iter().rev() {
+                if self.bytes <= limit / 2 { break }
+                if let Some(o) = self.map.remove(&k) { self.bytes -= size(&o.0) }
+            }
+        }
+    }
+    pub fn clear(&mut self) { self.map.clear(); self.bytes = 0 }
+}
+
+/// These work on folders of their own under the temporary folder, never on anything else.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs as sf;
+    struct Lab(String);
+    impl Lab {
+        fn new(n: &str) -> Lab { crate::com::init(); let d = std::env::temp_dir().join(format!("plume-lab-{}-{n}", std::process::id())); let _ = sf::remove_dir_all(&d); sf::create_dir_all(&d).unwrap(); Lab(sf::canonicalize(&d).unwrap().to_string_lossy().trim_start_matches("\\\\?\\").to_string()) }
+        fn p(&self, s: &str) -> String { join(&self.0, &s.replace('/', "\\")) }
+        fn put(&self, s: &str, text: &str) -> String { let p = self.p(s); sf::create_dir_all(parent(&p)).unwrap(); sf::write(&p, text).unwrap(); p }
+        fn read(&self, s: &str) -> String { sf::read_to_string(self.p(s)).unwrap_or("-".into()) }
+    }
+    impl Drop for Lab { fn drop(&mut self) { let _ = sf::remove_dir_all(format!("\\\\?\\{}", self.0)); } }
+    fn run(j: Job) -> Outcome { act(0, &j, true) }
+    fn back(o: Outcome) -> Outcome { run(o.undo.expect("can be undone").job) }
+
+    #[test]
+    fn copies_and_takes_it_back() {
+        let l = Lab::new("copy");
+        let a = l.put("a.txt", "A"); l.put("d/in/x.txt", "X"); sf::create_dir(l.p("to")).unwrap();
+        let o = run(Job::Copy(vec![a, l.p("d")], l.p("to")));
+        assert!(o.err.is_none(), "{o:?}");
+        assert_eq!((l.read("to\\a.txt"), l.read("to\\d\\in\\x.txt"), l.read("a.txt"), o.made.len()), ("A".into(), "X".into(), "A".into(), 2));
+        assert!(back(o).err.is_none());
+        assert_eq!((l.read("to\\a.txt"), l.read("a.txt"), l.read("d\\in\\x.txt")), ("-".into(), "A".into(), "X".into()));
+        assert!(!there(&l.p("to\\d")));
+    }
+    #[test]
+    fn copy_beside_itself_gets_a_new_name() {
+        let l = Lab::new("beside");
+        let a = l.put("a.txt", "A");
+        let o = run(Job::Copy(vec![a.clone()], l.0.clone()));
+        assert_eq!(o.made.len(), 1);
+        assert!(!same(&o.made[0], &a) && sf::read_to_string(&o.made[0]).unwrap() == "A" && l.read("a.txt") == "A");
+    }
+    #[test]
+    fn undo_of_a_move_leaves_older_files_alone() {
+        let l = Lab::new("move");
+        l.put("from/d/new.txt", "N"); l.put("to/d/old.txt", "O"); l.put("from/f.txt", "F");
+        let o = run(Job::Move(vec![l.p("from\\d"), l.p("from\\f.txt")], l.p("to")));
+        assert_eq!((l.read("to\\d\\new.txt"), l.read("to\\d\\old.txt"), l.read("to\\f.txt")), ("N".into(), "O".into(), "F".into()), "{o:?}");
+        assert_eq!(o.undo.as_ref().unwrap().job, Job::Back(vec![(l.p("to\\f.txt"), l.p("from\\f.txt"))]), "a merged folder must stay");
+        back(o);
+        assert_eq!((l.read("from\\f.txt"), l.read("to\\d\\old.txt"), l.read("to\\d\\new.txt")), ("F".into(), "O".into(), "N".into()));
+        let o = run(Job::Move(vec![l.p("to\\d")], l.p("from")));
+        let o2 = Outcome { undo: o.undo.clone(), ..Default::default() };
+        l.put("to/d/blocker.txt", "B");
+        assert!(back(o).err.is_some() && l.read("from\\d\\old.txt") == "O", "something new is in the way");
+        sf::remove_dir_all(l.p("to\\d")).unwrap();
+        assert!(back(o2).err.is_none() && l.read("to\\d\\old.txt") == "O");
+    }
+    #[test]
+    fn bin_and_back() {
+        let l = Lab::new("bin");
+        let (a, d) = (l.put("a.txt", "A"), l.put("d/x.txt", "X"));
+        let o = run(Job::Recycle(vec![a.clone(), parent(&d)]));
+        assert!(!there(&a) && !there(&d));
+        let Job::Back(v) = o.undo.clone().unwrap().job else { panic!() };
+        assert_eq!(v.len(), 2);
+        assert!(v.iter().all(|x| there(&x.0) && x.0.contains("$R")), "{v:?}");
+        let i = v[0].0.rfind("$R").unwrap();
+        let note = format!("{}$I{}", &v[0].0[..i], &v[0].0[i + 2..]);
+        assert!(there(&note));
+        let r = back(o);
+        assert!(r.err.is_none() && l.read("a.txt") == "A" && l.read("d\\x.txt") == "X" && !there(&note), "{r:?}");
+    }
+    #[test]
+    fn erase_only_what_was_named() {
+        let l = Lab::new("erase");
+        let a = l.put("a.txt", "A"); l.put("ab.txt", "B");
+        let o = run(Job::Erase(vec![a.clone()]));
+        assert!(!there(&a) && l.read("ab.txt") == "B" && o.undo.is_none());
+        assert!(run(Job::Erase(vec!["C:\\".into()])).err.is_some());
+    }
+    #[test]
+    fn renames_without_replacing() {
+        let l = Lab::new("rename");
+        let a = l.put("a.txt", "A"); l.put("b.txt", "B");
+        assert!(run(Job::Rename(a.clone(), "b.txt".into())).err.is_some());
+        assert!(run(Job::Rename(a.clone(), "x/y".into())).err.is_some());
+        assert_eq!((l.read("a.txt"), l.read("b.txt")), ("A".into(), "B".into()));
+        let o = run(Job::Rename(a.clone(), "A.TXT".into()));
+        assert_eq!(o.made, [l.p("A.TXT")], "{o:?}");
+        let o = run(Job::Rename(a, "żółw.txt".into()));
+        assert_eq!(l.read("żółw.txt"), "A");
+        back(o);
+        assert_eq!(l.read("A.TXT"), "A");
+    }
+    #[test]
+    fn odd_names_never_hit_a_neighbor() {
+        let l = Lab::new("odd");
+        l.put("foo", "keep");
+        for n in ["foo.", "foo "] { sf::write(format!("\\\\?\\{}\\{n}", l.0), "odd").unwrap() }
+        for n in ["foo.", "foo "] {
+            for j in [Job::Recycle(vec![l.p(n)]), Job::Erase(vec![l.p(n)]), Job::Rename(l.p(n), "z".into())] { let o = run(j.clone()); assert!(l.read("foo") == "keep", "{j:?} {o:?}") }
+        }
+    }
+    #[test]
+    fn refuses_loops() {
+        let l = Lab::new("loop");
+        l.put("d/e/x.txt", "X");
+        for j in [Job::Move(vec![l.p("d")], l.p("d\\e")), Job::Copy(vec![l.p("d")], l.p("d")), Job::Move(vec![l.p("d")], l.p("d"))] { assert!(run(j).err.is_some()) }
+        assert_eq!(l.read("d\\e\\x.txt"), "X");
+        let o = run(Job::Move(vec![l.p("d")], l.0.clone()));
+        assert!(o.err.is_none() && o.undo.is_none() && l.read("d\\e\\x.txt") == "X");
+    }
+    #[test]
+    fn stops_when_one_of_many_is_gone() {
+        let l = Lab::new("gone");
+        let a = l.put("a.txt", "A"); sf::create_dir(l.p("to")).unwrap();
+        assert!(run(Job::Move(vec![a, l.p("missing.txt")], l.p("to"))).err.is_some());
+        assert_eq!(l.read("a.txt"), "A", "nothing happens when the list is out of date");
+    }
+    #[test]
+    fn new_items_never_replace() {
+        let l = Lab::new("create");
+        l.put("New text file.txt", "mine");
+        assert_eq!(create(&l.0, "New text file.txt", false).unwrap(), "New text file (2).txt");
+        assert_eq!((create(&l.0, "New folder", true).unwrap(), create(&l.0, "New folder", true).unwrap()), ("New folder".into(), "New folder (2)".into()));
+        assert_eq!(l.read("New text file.txt"), "mine");
+        assert!(create(&l.p("nowhere"), "x.txt", false).is_err());
+    }
+    #[test]
+    fn lists_deep_and_big_folders() {
+        let l = Lab::new("list");
+        let mut deep = l.0.clone();
+        for _ in 0..8 { deep = join(&deep, &"d".repeat(40)) }
+        sf::create_dir_all(format!("\\\\?\\{deep}")).unwrap();
+        sf::write(format!("\\\\?\\{deep}\\needle one.txt"), "").unwrap();
+        for i in 0..500 { sf::write(l.p(&format!("f{i}")), "").unwrap() }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (port, live) = (Port { tx, h: 0 }, Arc::new(AtomicBool::new(true)));
+        let s = Sort { by: By::Name, desc: false, dirs: true };
+        list(port.clone(), 1, deep.clone(), s, live.clone());
+        let Msg::List { items, done: true, err: None, .. } = rx.recv().unwrap() else { panic!() };
+        assert_eq!(items[0].name, "needle one.txt");
+        list(port.clone(), 2, l.p("nope"), s, live.clone());
+        loop { if let Msg::List { gen: 2, err, done: true, .. } = rx.recv().unwrap() { assert!(err.unwrap().contains("does not exist")); break } }
+        search(port, 3, l.0.clone(), "NEEDLE *.txt".into(), false, live);
+        loop { if let Msg::Found { gen: 3, items, done: true, scanned } = rx.recv().unwrap() { assert_eq!((items.len(), scanned), (1, 509)); break } }
+    }
+    #[test]
+    fn data_objects_carry_paths_and_intent() {
+        let l = Lab::new("data");
+        let v = vec![l.put("a.txt", "A"), l.put("b ż.txt", "B")];
+        let d = data_object(&v).unwrap();
+        set_number(&d, CFSTR_PREFERREDDROPEFFECT, 2);
+        assert_eq!((files_in(&d), get_number(&d, CFSTR_PREFERREDDROPEFFECT)), (v, Some(2)));
+    }
+    #[test]
+    fn cache_stays_within_its_limit() {
+        let mut c = IconCache::default();
+        for i in 0..200 { c.put((IconKey::Ext(i.to_string()), 32), Some(Image { w: 32, h: 32, px: vec![0; 1024], small: vec![] }), 200_000) }
+        assert!(c.bytes <= 200_000 && c.get(&(IconKey::Ext("199".into()), 32)).is_some() && c.get(&(IconKey::Ext("0".into()), 32)).is_none());
+    }
+}
