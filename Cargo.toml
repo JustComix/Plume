@@ -26,6 +26,14 @@ version = "0.3"
 [dependencies.windows-core]
 version = "0.62"
 
+# Only used in zipdir.rs, to unpack zip files. The second one is for the kind Windows itself makes above 2 GB.
+[dependencies.flate2]
+version = "1.1"
+default-features = false
+features = ["rust_backend"]
+[dependencies.deflate64]
+version = "0.1.12"
+
 [features]
 # Lets a test script simulate hovering without moving the real pointer.
 test-input = []

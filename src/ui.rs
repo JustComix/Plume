@@ -948,7 +948,7 @@ impl Ui {
             }
             Act::Licenses => {
                 let f = std::env::temp_dir().join("Plume licenses.txt");
-                if std::fs::write(&f, format!("{}\n\n{}", crate::fonts::LICENSES, crate::looks::LICENSE)).is_ok() { launch(&f.to_string_lossy(), ""); }
+                if std::fs::write(&f, format!("{}\n\n{}\n\n{}", crate::fonts::LICENSES, crate::looks::LICENSE, crate::zipdir::LICENSES)).is_ok() { launch(&f.to_string_lossy(), ""); }
             }
             Act::Sys(i) => sys_set(i, !sys_get(i)),
             Act::Reset => {
@@ -956,7 +956,7 @@ impl Ui {
                 if q == IDOK { let old = std::mem::take(&mut self.cfg); (self.cfg.widgets, self.cfg.city, self.cfg.loc, self.cfg.tray, self.cfg.start_widgets) = (old.widgets, old.city, old.loc, old.tray, old.start_widgets); self.commit_all(); self.note = "Settings reset".into() }
             }
             Act::Update => crate::update::open(false),
-            Act::Folder => { launch(&dir().to_string_lossy(), ""); }
+            Act::Folder => { let d = dir(); if self.cfg.on(K::FilesOn) { crate::files::open(&d.to_string_lossy()) } else { launch(&d.to_string_lossy(), ""); } }
             Act::Bar => {
                 let b = bar();
                 if b != 0 { unsafe { PostMessageW(b as _, M_QUIT, 0, 0); } } else if let Ok(e) = std::env::current_exe() { let _ = std::process::Command::new(e).spawn(); }

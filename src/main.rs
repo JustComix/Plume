@@ -27,6 +27,7 @@ mod update;
 mod widgets;
 mod win;
 mod wins;
+mod zipdir;
 
 use win::*;
 

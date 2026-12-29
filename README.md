@@ -34,7 +34,7 @@ Run `Make setup.cmd` to build `Plume-Setup.exe`, a single file to give to someon
 
 ## Plume Files
 
-A fast file window to use instead of Windows File Explorer. It is off until you turn it on in Settings > Plume Files. File Explorer stays on the PC and works as before.
+A fast file window to use instead of Windows File Explorer. It is off until you turn it on in Settings > Plume Files. While it is on, folders and zip files you open from the bar, the Start menu, search and Plume's own menus open in it too. File Explorer stays on the PC, stays the Windows default for folders and works as before.
 
 - **Turning it on** adds a folder button to the bar and lets Windows key + E open Plume Files. Both can be changed in the same place, along with columns, row height, text size, single or double click and colors. It follows the colors of your theme unless you pick your own.
 - **Nothing runs until you open it.** It is a program of its own that ends when you close the window, after finishing copies that are still running.
@@ -49,7 +49,9 @@ Known limits:
 - Files that replaced others, or folders that joined others, are left out of undo. Plume Files says so when that happens.
 - An undo that is blocked, because a file with the old name is in the way, stays first in line until that file is gone.
 - Names ending in a dot or a space are shown, but Windows cannot handle them safely, so Plume Files leaves them alone.
-- Phones, cameras and the inside of zip files open in File Explorer or their own program.
+- Zip files open like folders. Extract all makes a new folder next to the zip, Extract to asks for a place, and both can be undone. Nothing that is already there is ever replaced: a second copy gets a number.
+- Inside a zip file nothing can be changed. A file opened there is a read-only copy that goes away after some days, and programs and scripts have to be extracted before they start. Copy works, dragging out does not. Zip files with a password cannot be extracted.
+- Phones, cameras and the Recycle Bin open in File Explorer.
 
 ## Layout and fonts
 
@@ -158,6 +160,7 @@ To publish a version: raise `version` in `Cargo.toml`, run `Make setup.cmd`, and
 | `files.rs` | Plume Files: the window, tabs, input and drawing |
 | `fmodel.rs` | Its lists, sorting, filtering and paths |
 | `fshell.rs` | Its work with Windows: reading folders, file actions, undo, icons, clipboard, dragging |
+| `zipdir.rs` | Reading zip files and safely extracting them |
 | `canvas.rs`, `win.rs`, `com.rs` | Renderer, Win32 plumbing, COM calls |
 
 ## Fonts and symbols
@@ -165,3 +168,5 @@ To publish a version: raise `version` in `Cargo.toml`, run `Make setup.cmd`, and
 The built-in fonts come from [Google Fonts](https://github.com/google/fonts), unchanged, under the SIL Open Font License 1.1 or the Apache License 2.0. Each font's license is beside it in `assets/fonts`, and Settings > Behavior > Licenses shows them all.
 
 The built-in icon symbols come from [Phosphor Icons](https://github.com/phosphor-icons/core) under the MIT License, in `assets/symbols/LICENSE.txt`.
+
+Zip files are unpacked with `flate2`, `miniz_oxide` and `deflate64` and the small libraries they need, under the MIT License (`adler2`, `cfg-if`, `crc32fast`, `simd-adler32` too). The texts are in `assets/zip/LICENSES.txt`.

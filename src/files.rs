@@ -2,7 +2,7 @@
 use crate::anim::approach;
 use crate::canvas::*;
 use crate::fmodel::*;
-use crate::fshell::{self, DropHost, IconCache, IconKey, Icons, Job, Msg, Port, Undo, Watch, WORKING};
+use crate::fshell::{self, DropHost, IconCache, IconKey, Icons, Job, Msg, Port, Take, Undo, Watch, WORKING};
 use crate::menus::{self, bold, font, item, sep, Cmd, Menu};
 use crate::settings::{Cfg, K};
 use crate::win::*;
@@ -18,14 +18,14 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Do {
     Open, OpenTab, OpenSide, OpenWith, Cut, Copy, Paste, Duplicate, CopyPath, Rename, Recycle, Erase, NewFolder, NewFile, Undo, All, Invert, Reload,
-    Properties, Windows, Terminal, Explorer, PinIt, PinHere, Unpin(usize), PinUp(usize), PinDown(usize), Side(usize, bool), SideProps(usize), Hidden, Grid, Split, Swap, Sidebar,
+    Properties, Windows, Terminal, Explorer, PinIt, PinHere, Unpin(usize), PinUp(usize), PinDown(usize), Side(usize, bool), SideProps(usize), Hidden, Grid, Split, Swap, Sidebar, Extract, ExtractTo,
     Settings, NewTab, CloseTab(usize), OtherTabs(usize), CloneTab(usize), Reopen, NewWindow, SortBy(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     Tab(usize), TabX(usize), NewTab, Min, Max, Shut, Back, Fwd, Up, Reload, Crumb(usize), Address, Search, SearchX, Split, View, More, Side(usize), SideEdge,
-    Head(usize, By), Edge(usize, usize), Row(usize, usize), Blank(usize), Scroll(usize), Undo, NoteX, Fallback(usize),
+    Head(usize, By), Edge(usize, usize), Row(usize, usize), Blank(usize), Scroll(usize), Undo, NoteX, Fallback(usize), Stop, Take(usize, bool),
 }
 /// Something Windows runs with a loop of its own. It starts only after the current event is done with.
 enum Modal { Drag(Vec<String>) }
@@ -77,7 +77,7 @@ struct Files {
     mouse: (f32, f32), press: Option<(Act, (f32, f32), bool)>, last: Option<(Act, Instant, (f32, f32))>, band: Option<(usize, (f32, f32), Vec<bool>)>,
     edit: Option<(Field, Edit)>, edit_at: (R, f32), menu: Option<Menu>, modal: Option<Modal>,
     drop: Option<(Act, String)>, spring: Option<(Act, Instant)>, typed: (String, Option<Instant>), high: u16,
-    undo: Vec<Undo>, note: Option<(String, Instant, bool)>, dirty: bool, leaving: bool, active: bool, max: bool, timer: bool, hint: &'static str, drawn: u32, slowest: f32,
+    running: Vec<(Arc<AtomicBool>, String)>, undo: Vec<Undo>, note: Option<(String, Instant, bool)>, dirty: bool, leaving: bool, active: bool, max: bool, timer: bool, hint: &'static str, drawn: u32, slowest: f32,
 }
 
 thread_local! {
@@ -169,6 +169,9 @@ pub fn open(path: &str) {
     let p = path.to_string();
     std::thread::spawn(move || if !hand_over(&p) { start(&[], &p) });
 }
+/// Opens the folder something is in and selects it there. The sign in front cannot be part of a real path.
+pub fn show(path: &str) { open(&format!("|{path}")) }
+fn asked(p: &str) -> String { if p.starts_with('|') { p.into() } else { clean(p) } }
 /// Opens one more window.
 pub fn another() { start(&["--new"], "") }
 fn start(how: &[&str], path: &str) {
@@ -198,7 +201,7 @@ fn hand_over(path: &str) -> bool {
 pub fn run_files() {
     let args: Vec<String> = std::env::args().skip(2).collect();
     let fresh = args.first().is_some_and(|a| a == "--new");
-    let path = args.iter().find(|a| *a != "--new").map(|p| clean(p)).unwrap_or_default();
+    let path = args.iter().find(|a| *a != "--new").map(|p| asked(p)).unwrap_or_default();
     if !fresh && hand_over(&path) { return }
     unsafe {
         let _ = windows::Win32::System::Ole::OleInitialize(None);
@@ -233,6 +236,7 @@ pub fn run_files() {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let port = Port { tx, h: hw };
+    std::thread::spawn(|| crate::zipdir::sweep(Duration::from_secs(2 * 86_400)));
     let homes = fshell::home_folders();
     let pins = st.pins.clone().unwrap_or_else(|| homes.clone());
     let mut r: RECT = unsafe { std::mem::zeroed() };
@@ -241,7 +245,7 @@ pub fn run_files() {
         h: hw, cv: Canvas::new(r.right.max(1), r.bottom.max(1)), pal: pal(&cfg), s: unsafe { GetDpiForWindow(hw as _) } as f32 / 96., tabs: vec![], tab: 0, closed: vec![], gen: 0,
         icons: Icons::new(port.clone()), port: port.clone(), rx, cache: IconCache::default(), types: HashMap::new(), asked: vec![], zones: vec![], crumbs: vec![], side: vec![], drives: vec![], homes,
         primary: !fresh, pins, mouse: (-1., -1.), press: None, last: None, band: None, edit: None, edit_at: (R::default(), 0.), menu: None, modal: None, drop: None, spring: None, typed: (String::new(), None), high: 0,
-        undo: vec![], note: None, dirty: true, leaving: false, active: true, max: zoomed, timer: false, hint: "", drawn: 0, slowest: 0., cfg, st,
+        running: vec![], undo: vec![], note: None, dirty: true, leaving: false, active: true, max: zoomed, timer: false, hint: "", drawn: 0, slowest: 0., cfg, st,
     };
     fshell::dark_menus(f.pal.dark);
     f.frame_color();
@@ -311,6 +315,13 @@ impl Files {
     fn make_tab(&self, paths: &[String]) -> Tab { let mut panes: Vec<Pane> = paths.iter().take(2).map(|p| self.view(p)).collect(); if panes.is_empty() { panes.push(self.view("")) } Tab { panes, at: 0 } }
     /// Shows a folder that came from outside. One that is already open in a tab is not opened twice.
     fn bring(&mut self, path: &str) {
+        if let Some(f) = path.strip_prefix('|') {
+            self.bring(&parent(f));
+            let v = &mut self.pane().v;
+            v.filter.clear();
+            v.want = vec![leaf(f)];
+            return;
+        }
         match self.tabs.iter().position(|t| t.panes.len() == 1 && !t.panes[0].v.deep && same(&t.panes[0].v.path, path)) {
             Some(i) => { self.stop_edit(true); self.tab = i; self.show_tab() }
             None if !self.tabs.is_empty() && self.here().v.path.is_empty() && self.here().loaded => self.go(path),
@@ -418,10 +429,11 @@ impl Files {
 
     fn message(&mut self, m: Msg) {
         match m {
-            Msg::List { gen, items, done, err } => for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes).filter(|p| p.v.gen == gen && !p.v.deep) {
+            Msg::List { gen, items, done, err, zip } => for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes).filter(|p| p.v.gen == gen && !p.v.deep) {
                 // A refresh keeps the old list until the new one is complete, so nothing jumps.
                 if !done && p.v.state == State::Ready { continue }
                 if done { p.busy = false; p.took = p.asked.elapsed() }
+                p.v.zip = zip;
                 p.v.state = match err { Some(ref e) => State::Failed(e.clone()), None if done => State::Ready, None => State::Loading };
                 p.v.fill(if err.is_some() { vec![] } else { items });
                 if done { if let Some(s) = p.v.restore.take() { (p.v.scroll, p.v.scroll_to, p.v.reveal) = (s, s, false) } }
@@ -496,6 +508,14 @@ impl Files {
                 p.v.fill(keep);
             },
             Msg::Note(n) => self.say(n),
+            Msg::Busy { stop, text } => {
+                let at = self.running.iter().position(|r| Arc::ptr_eq(&r.0, &stop));
+                match (at, text) { (Some(i), Some(t)) => self.running[i].1 = t, (Some(i), None) => { self.running.remove(i); } (None, Some(t)) => { self.note = None; self.running.push((stop, t)) } _ => {} }
+            }
+            Msg::Out { zip, made } => if let (true, Some(m)) = (within(&self.here().v.path, &zip), made.first()) {
+                if made.len() == 1 && std::path::Path::new(m).is_dir() { self.go(m) } else { self.go(&parent(m)); self.pane().v.want = made.iter().map(|m| leaf(m)).collect() }
+            },
+            Msg::Copied { paths, turn } => if fshell::clip_turn() == turn { self.copy_out(&paths, false) } else { self.say("Something else was copied in the meantime. Copy again.".into()) },
         }
         self.dirty = true;
     }
@@ -504,6 +524,7 @@ impl Files {
     fn refresh(&mut self) {
         for i in 0..self.tabs[self.tab].panes.len() {
             let p = &mut self.tabs[self.tab].panes[i];
+            if p.v.deep && p.v.zip { continue }
             if p.v.deep {
                 // Search results are not watched, so drop what is gone.
                 fshell::gone(self.port.clone(), p.v.gen, p.v.items.iter().map(|e| p.v.full(e)).collect());
@@ -515,10 +536,10 @@ impl Files {
     fn job(&mut self, j: Job) -> Arc<AtomicBool> { fshell::start(self.port.clone(), j) }
     fn opened(&mut self, tab: bool) {
         let v = &self.here().v;
-        let (dirs, files): (Vec<&Entry>, Vec<&Entry>) = v.picked().into_iter().partition(|e| e.is_dir());
+        let (dirs, files): (Vec<&Entry>, Vec<&Entry>) = v.picked().into_iter().partition(|e| v.enters(e));
         let (dirs, files): (Vec<String>, Vec<String>) = (dirs.iter().map(|e| v.full(e)).collect(), files.iter().map(|e| v.full(e)).collect());
         if files.len() > 15 || dirs.len() > 15 { return self.say("That is a lot at once. Select up to 15 items to open.".into()) }
-        if !files.is_empty() { fshell::open(self.port.clone(), files, "") }
+        if !files.is_empty() { if v.zip { fshell::unzip(self.port.clone(), files, Take::Open(tab || !dirs.is_empty())) } else { fshell::open(self.port.clone(), files, "") } }
         if dirs.len() == 1 && !tab { self.go(&dirs[0]) } else { for d in dirs { self.add_tab(&d) } }
     }
     fn copy_out(&mut self, v: &[String], cut: bool) {
@@ -548,9 +569,11 @@ impl Files {
     }
     pub fn act(&mut self, d: Do) {
         let i = self.tabs[self.tab].at;
-        let (path, deep) = { let v = &self.here().v; (v.path.clone(), v.deep) };
+        let (path, deep, zip) = { let v = &self.here().v; (v.path.clone(), v.deep, v.zip) };
         let picked = self.here().v.paths();
-        let real = !path.is_empty() && !deep;
+        let real = !path.is_empty() && !deep && !zip;
+        // Files stay as they are inside a zip.
+        if zip && matches!(d, Do::Cut | Do::Paste | Do::Duplicate | Do::Rename | Do::Recycle | Do::Erase | Do::NewFolder | Do::NewFile | Do::Terminal | Do::OpenWith | Do::Windows) { return self.say("Nothing can be changed inside a zip file. Extract it first.".into()) }
         // Home folders and drives can be opened, not moved or thrown away.
         let fixed = path.is_empty() && !deep;
         self.dirty = true;
@@ -559,6 +582,11 @@ impl Files {
             Do::OpenTab => self.opened(true),
             Do::OpenSide => if let Some(p) = picked.first().cloned() { if self.tabs[self.tab].panes.len() < 2 { self.act(Do::Split) } self.go_in(1 - i.min(1), &p) },
             Do::OpenWith => fshell::open(self.port.clone(), picked.into_iter().take(1).collect(), "openas"),
+            Do::Copy if zip => if !picked.is_empty() { fshell::unzip(self.port.clone(), picked, Take::Copy) },
+            Do::Extract | Do::ExtractTo => {
+                let v = if zip && !picked.is_empty() { picked } else if zip { crate::zipdir::locate(&path).map(|z| vec![z.0]).unwrap_or_default() } else { picked.into_iter().take(1).collect() };
+                if !v.is_empty() { fshell::unzip(self.port.clone(), v, if d == Do::ExtractTo { Take::Ask } else { Take::Beside }) }
+            }
             Do::Cut | Do::Copy => if !picked.is_empty() && !fixed {
                 self.copy_out(&picked, d == Do::Cut);
             },
@@ -581,10 +609,16 @@ impl Files {
             Do::NewFile => if real { fshell::make(self.port.clone(), path, false) },
             Do::Undo => match self.undo.pop() {
                 Some(u) if u.what.is_empty() => self.say("The last action cannot be undone. Undo again for the one before it.".into()),
-                Some(u) => { self.note = None; fshell::start_back(self.port.clone(), u); } None => self.say("Nothing to undo here.".into()) },
+                Some(u) => {
+                    self.note = None;
+                    // Do not stay in a folder that is about to go.
+                    if let Job::Recycle(v) = &u.job { let at = self.here().v.path.clone(); if let Some(m) = v.iter().find(|m| within(&at, m)) { self.go(&parent(m)) } }
+                    fshell::start_back(self.port.clone(), u);
+                } None => self.say("Nothing to undo here.".into()) },
             Do::All => self.pane().v.all(),
             Do::Invert => self.pane().v.invert(),
             Do::Reload => { self.cache.clear(); self.asked.clear(); if deep { self.deep() } else { self.refresh() } fshell::drives(self.port.clone()) }
+            Do::Properties | Do::Explorer if zip => if let Some((z, _)) = crate::zipdir::locate(&path) { if d == Do::Properties { fshell::properties(self.port.clone(), vec![z]) } else { shell_in(&explorer(), &format!("/select,\"{z}\""), ""); } },
             Do::Properties => if !picked.is_empty() { fshell::properties(self.port.clone(), picked) } else if real { fshell::properties(self.port.clone(), vec![path]) },
             Do::Windows => {
                 let v = &self.here().v;
@@ -599,7 +633,7 @@ impl Files {
             Do::Terminal => if real { if !shell_in("wt.exe", &format!("-d \"{}\"", path.trim_end_matches('\\').to_string() + if is_root(&path) { "\\\\" } else { "" }), &path) { shell_in("powershell.exe", "", &path); } },
             Do::Explorer => { let e = explorer(); if path.is_empty() { shell_in(&e, "", "") } else if let Some(f) = picked.first() { shell_in(&e, &format!("/select,\"{f}\""), "") } else { shell_in(&e, &format!("\"{path}\""), "") }; }
             Do::PinIt => { for p in picked { if !self.pins.iter().any(|q| same(q, &p)) { self.pins.push(p) } } self.save_pins() }
-            Do::PinHere => { if real && !self.pins.iter().any(|q| same(q, &path)) { self.pins.push(path) } self.save_pins() }
+            Do::PinHere => { if (real || zip) && !self.pins.iter().any(|q| same(q, &path)) { self.pins.push(path) } self.save_pins() }
             Do::Unpin(n) => if n < self.pins.len() { self.pins.remove(n); self.save_pins() },
             Do::PinUp(n) => if n > 0 && n < self.pins.len() { self.pins.swap(n, n - 1); self.save_pins() },
             Do::PinDown(n) => if n + 1 < self.pins.len() { self.pins.swap(n, n + 1); self.save_pins() },
@@ -623,7 +657,7 @@ impl Files {
             Do::OtherTabs(n) => { for k in (0..self.tabs.len()).rev() { if k != n { self.close_tab(k) } } }
             Do::CloneTab(n) => { let v: Vec<String> = self.tabs[n].panes.iter().map(|p| p.v.path.clone()).collect(); let t = self.make_tab(&v); self.tabs.insert(n + 1, t); self.tab = n + 1; self.show_tab() }
             Do::Reopen => if let Some(v) = self.closed.pop() { let t = self.make_tab(&v); self.tabs.push(t); self.tab = self.tabs.len() - 1; self.show_tab() },
-            Do::NewWindow => start(&["--new"], if real { &path } else { "" }),
+            Do::NewWindow => start(&["--new"], if real || zip && !deep { &path } else { "" }),
             Do::SortBy(b) => { let by = [By::Name, By::Time, By::Type, By::Size][b as usize & 3]; self.sort_by(i, by) }
         }
     }
@@ -986,7 +1020,9 @@ impl Files {
     }
 
     fn picture(&mut self, e: &Entry, full: &str, size: i32, need: &mut Vec<(IconKey, i32)>) -> (IconKey, i32) {
-        let k = (fshell::icon_key(e, full, self.cfg.on(K::FilesThumbs) && size >= 28), size);
+        // What is inside a zip has no picture of its own that could be read.
+        let key = if self.here().v.zip && crate::zipdir::maybe(&parent(full)) { if e.is_dir() { IconKey::Folder } else { IconKey::Ext(e.ext()) } } else { fshell::icon_key(e, full, self.cfg.on(K::FilesThumbs) && size >= 28) };
+        let k = (key, size);
         if self.cache.get(&k).is_none() && !need.contains(&k) { need.push(k.clone()) }
         k
     }
@@ -1025,6 +1061,24 @@ impl Files {
             while text_w(&n, f) > q.w - 26. * s { match n.trim_start_matches("...\\").split_once('\\') { Some((_, b)) if !b.is_empty() => n = format!("...\\{b}"), _ => break } }
             cv.text(R::new(q.x + 14. * s, q.y, q.w - 24. * s, q.h), &n, f, if mine { p.text } else { p.dim }, 0, 1);
             self.zones.push((q, Act::Blank(i)));
+            y += q.h;
+        }
+        if self.tabs[t].panes[i].v.zip && !matches!(self.tabs[t].panes[i].v.state, State::Failed(_)) {
+            let q = R::new(r.x, y, r.w, 40. * s);
+            cv.rrect(q, 0., with_alpha(p.accent, 0.1));
+            self.zones.push((q, Act::Blank(i)));
+            let mut e = q.x + q.w - 12. * s;
+            for (n, ask) in [("Extract to...", true), ("Extract all", false)] {
+                let w = text_w(n, font(12.5 * s)) + 26. * s;
+                e -= w;
+                let b = R::new(e, q.y + 6. * s, w, q.h - 12. * s);
+                let hot = self.hot(b);
+                cv.rrect(b, rad, if ask { mix(p.field, p.text, if hot { 0.14 } else { 0.05 }) } else if hot { mix(p.accent, 0xffffffff, 0.2) } else { p.accent });
+                cv.text(b, n, font(12.5 * s), if ask { p.text } else { p.on_accent }, 1, 1);
+                self.zones.push((b, Act::Take(i, ask)));
+                e -= 8. * s;
+            }
+            cv.text(R::new(q.x + 14. * s, q.y, e - q.x - 20. * s, q.h), "Inside a zip file. Extract it to change anything.", font(12.5 * s), p.dim, 0, 1);
             y += q.h;
         }
         let list = !self.tabs[t].panes[i].v.grid && !home;
@@ -1112,7 +1166,7 @@ impl Files {
         let v = &self.tabs[t].panes[i].v;
         if v.order.is_empty() {
             let (title, more) = match &v.state {
-                State::Failed(e) => (e.clone(), Some("Open in Windows File Explorer")),
+                State::Failed(e) => (e.clone(), Some(if v.zip { "Open with another program" } else { "Open in Windows File Explorer" })),
                 State::Loading if self.tabs[t].panes[i].asked.elapsed() < Duration::from_millis(250) => (String::new(), None),
                 State::Loading if v.deep => (format!("Looking through {} items...", self.tabs[t].panes[i].scanned), None),
                 State::Loading => ("Opening...".into(), None),
@@ -1191,10 +1245,11 @@ impl Files {
         cv.text(R::new(r.x + r.w - w - 14. * s, r.y, w + s, r.h), &right, f, p.dim, 0, 1);
     }
     fn draw_note(&mut self, cv: &mut Canvas, r: R) {
-        let Some((t, _, undo)) = &self.note else { return };
-        let (s, p, rad, undo) = (self.s, self.pal, self.rad(), *undo && !self.undo.is_empty());
+        // News first, then how far the extracting is.
+        let (t, undo, stop) = match (&self.note, self.running.last()) { (Some((t, _, u)), _) => (t.clone(), *u && !self.undo.is_empty(), false), (None, Some((_, t))) => (t.clone(), false, true), _ => return };
+        let (t, s, p, rad) = (&t, self.s, self.pal, self.rad());
         let f = font(12.5 * s);
-        let extra = if undo { 118. } else { 40. } * s;
+        let extra = if undo { 118. } else if stop { 82. } else { 40. } * s;
         let w = (text_w(t, f) + 24. * s + extra).min(r.w - 24. * s);
         let b = R::new(r.x + (r.w - w) / 2., r.y + r.h - 52. * s, w, 38. * s);
         cv.shadow(b, rad, 12. * s, 0x60000000);
@@ -1205,6 +1260,12 @@ impl Files {
             cv.rrect(u, rad, if self.hot(u) { mix(p.accent, 0xffffffff, 0.2) } else { p.accent });
             cv.text(u, "Undo", bold(12. * s), p.on_accent, 1, 1);
             self.zones.push((u, Act::Undo));
+        }
+        if stop {
+            let u = R::new(b.x + b.w - 74. * s, b.y + 6. * s, 68. * s, b.h - 12. * s);
+            cv.rrect(u, rad, if self.hot(u) { mix(p.accent, 0xffffffff, 0.2) } else { p.accent });
+            cv.text(u, "Stop", bold(12. * s), p.on_accent, 1, 1);
+            return self.zones.push((u, Act::Stop));
         }
         let x = R::new(b.x + b.w - 33. * s, b.y + 6. * s, 26. * s, b.h - 12. * s);
         if self.hot(x) { cv.rrect(x, rad, p.hover) }
@@ -1318,6 +1379,9 @@ impl Files {
             Act::Head(i, b) => { self.focus_pane(i); self.sort_by(i, b) }
             Act::Undo => self.act(Do::Undo),
             Act::NoteX => self.note = None,
+            Act::Stop => if let Some(r) = self.running.last() { r.0.store(true, SeqCst) },
+            Act::Take(i, ask) => { self.focus_pane(i); self.pane().v.clear_sel(); self.act(if ask { Do::ExtractTo } else { Do::Extract }) }
+            Act::Fallback(i) if self.tabs[self.tab].panes[i].v.zip => if let Some((z, _)) = crate::zipdir::locate(&self.tabs[self.tab].panes[i].v.path) { fshell::open(self.port.clone(), vec![z], "openas") },
             Act::Fallback(_) => { let p = self.here().v.path.clone(); shell_in(&explorer(), &format!("\"{p}\""), ""); }
             _ => {}
         }
@@ -1344,6 +1408,7 @@ impl Files {
                 _ if edit => { let p = self.edit_pos(x); if let Some((_, e)) = &mut self.edit { e.caret = p } self.dirty = true }
                 Act::Row(i, _) if far => {
                     let v = &self.tabs[self.tab].panes[i].v;
+                    if v.zip { self.press = None; self.dirty = true; return self.say("To take something out of a zip file, use Extract or Copy.".into()) }
                     // Drives and the folders on the home page stay where they are.
                     if !v.path.is_empty() || v.deep { let v = v.paths(); if !v.is_empty() { self.press = None; self.modal = Some(Modal::Drag(v)) } }
                 }
@@ -1432,9 +1497,16 @@ impl Files {
         let d = |g, l: &str, d| item(g, l, Cmd::Files(d));
         let v = &self.here().v;
         let sel = v.picked();
-        let (dirs, one) = (sel.iter().all(|e| e.is_dir()), sel.len() == 1);
+        let (dirs, one) = (sel.iter().all(|e| v.enters(e)), sel.len() == 1);
         let mut m = vec![d("\u{E8E5}", "Open", Do::Open)];
+        if v.zip {
+            if dirs { m.push(d("\u{E710}", "Open in new tab", Do::OpenTab)) }
+            m.extend([sep(), d("\u{E8B7}", "Extract", Do::Extract), d("\u{E8DE}", "Extract to...", Do::ExtractTo), d("\u{E8C8}", "Copy", Do::Copy), sep(), d("\u{E71B}", if one { "Copy path" } else { "Copy paths" }, Do::CopyPath)]);
+            return m;
+        }
+        let zip = one && !sel[0].is_dir() && dirs;
         if dirs { m.push(d("\u{E710}", "Open in new tab", Do::OpenTab)); if one { m.push(d("\u{E746}", "Open on the other side", Do::OpenSide)) } } else if one { m.push(d("\u{E7AC}", "Open with", Do::OpenWith)) }
+        if zip { m.extend([d("\u{E7AC}", "Open with", Do::OpenWith), sep(), d("\u{E8B7}", "Extract all", Do::Extract), d("\u{E8DE}", "Extract to...", Do::ExtractTo)]) }
         if !Self::home(self.here()) {
             m.extend([sep(), d("\u{E8C6}", "Cut", Do::Cut), d("\u{E8C8}", "Copy", Do::Copy)]);
             if !v.deep { m.push(d("\u{F413}", "Make a copy here", Do::Duplicate)) }
@@ -1450,7 +1522,8 @@ impl Files {
         let d = |g, l: &str, d| item(g, l, Cmd::Files(d));
         let v = &self.here().v;
         let mut m = vec![];
-        if !v.path.is_empty() && !v.deep {
+        if v.zip { m.extend([d("\u{E8B7}", "Extract all", Do::Extract), d("\u{E8DE}", "Extract to...", Do::ExtractTo)]) }
+        if !v.path.is_empty() && !v.deep && !v.zip {
             m.extend([d("\u{E8F4}", "New folder", Do::NewFolder), d("\u{E8A5}", "New text file", Do::NewFile)]);
             if fshell::can_paste() { m.push(d("\u{E77F}", "Paste", Do::Paste)) }
         }
@@ -1458,7 +1531,8 @@ impl Files {
         if !m.is_empty() { m.push(sep()) }
         m.push(d(if v.grid { "\u{E8FD}" } else { "\u{E80A}" }, if v.grid { "Show as a list" } else { "Show as icons" }, Do::Grid));
         m.extend([d("\u{E8B3}", "Select all", Do::All), d("\u{E72C}", "Refresh", Do::Reload)]);
-        if !v.path.is_empty() && !v.deep { m.extend([sep(), d("\u{E718}", "Add this folder to the sidebar", Do::PinHere), d("\u{E756}", "Open a terminal here", Do::Terminal), d("\u{E8DA}", "Open in Windows File Explorer", Do::Explorer), d("\u{E946}", "Properties", Do::Properties), sep(), d("\u{E8C4}", "More from Windows", Do::Windows)]) }
+        if v.zip && !v.deep { m.extend([sep(), d("\u{E718}", "Add this folder to the sidebar", Do::PinHere), d("\u{E946}", "Properties of the zip file", Do::Properties)]) }
+        if !v.path.is_empty() && !v.deep && !v.zip { m.extend([sep(), d("\u{E718}", "Add this folder to the sidebar", Do::PinHere), d("\u{E756}", "Open a terminal here", Do::Terminal), d("\u{E8DA}", "Open in Windows File Explorer", Do::Explorer), d("\u{E946}", "Properties", Do::Properties), sep(), d("\u{E8C4}", "More from Windows", Do::Windows)]) }
         m
     }
 
@@ -1597,6 +1671,7 @@ impl Files {
                 Act::Crumb(n) => (a, self.crumbs.get(n)?.clone()),
                 _ => return None,
             };
+            if crate::zipdir::maybe(&dir) && crate::zipdir::locate(&dir).is_some() { return None }
             if dir.is_empty() || dir.starts_with("shell:") || files.iter().any(|f| within(&dir, f)) { return None }
             // Windows' own rule: move on the same drive, copy to another. Ctrl copies, Shift moves.
             let effect = if keys & 8 != 0 { fshell::COPY } else if keys & 4 != 0 || files.first().is_some_and(|f| volume(f) == volume(&dir)) { fshell::MOVE } else { fshell::COPY };
@@ -1658,7 +1733,7 @@ impl Files {
             WM_RBUTTONUP => { self.mouse = (x, y); self.context(x, y) }
             WM_MBUTTONUP => match self.hit(x, y) {
                 Some(Act::Tab(i) | Act::TabX(i)) => self.close_tab(i),
-                Some(Act::Row(i, pos)) => { self.focus_pane(i); let v = &mut self.pane().v; if v.at(pos).is_some_and(|e| e.is_dir()) { v.only(pos); self.opened(true) } }
+                Some(Act::Row(i, pos)) => { self.focus_pane(i); let v = &mut self.pane().v; if v.at(pos).is_some_and(|e| v.enters(e)) { v.only(pos); self.opened(true) } }
                 Some(Act::Side(n)) => if self.side.get(n).is_some_and(|s| !s.1.starts_with("shell:")) { self.act(Do::Side(n, true)) },
                 Some(Act::Crumb(n)) => if let Some(p) = self.crumbs.get(n).cloned() { self.add_tab(&p) },
                 _ => {}
@@ -1685,7 +1760,7 @@ impl Files {
             WM_COPYDATA => {
                 let v = INBOX.with(|b| std::mem::take(&mut *b.borrow_mut()));
                 if std::mem::take(&mut self.leaving) || unsafe { IsWindowVisible(self.h as _) } == 0 { unsafe { ShowWindow(self.h as _, SW_SHOW); } }
-                for p in v { let p = clean(&p); if !p.is_empty() { self.bring(&p) } }
+                for p in v { let p = asked(&p); if !p.is_empty() { self.bring(&p) } }
             }
             WM_DEVICECHANGE => fshell::drives(self.port.clone()),
             WM_SETTINGCHANGE => self.look(),

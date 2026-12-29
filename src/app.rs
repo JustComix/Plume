@@ -1143,7 +1143,7 @@ impl App {
             Cmd::PinApp(n, l) => self.add_pin(Pin { name: n, launch: l, exe: String::new(), look: String::new() }),
             Cmd::CloseAll(id) => { let w = self.group(&id).map(|g| g.wins.clone()).unwrap_or_default(); for h in w { self.close_window(h) } }
             Cmd::EndTask(id) => { let w = self.group(&id).map(|g| g.wins.clone()).unwrap_or_default(); wins::end_task(&w) }
-            Cmd::Folder(p) => spawn_launch("explorer.exe".into(), format!("/select,\"{p}\"")),
+            Cmd::Folder(p) => if self.cfg.on(K::FilesOn) { crate::files::show(&p) } else { spawn_launch("explorer.exe".into(), format!("/select,\"{p}\"")) },
             Cmd::Settings => open_settings(),
             Cmd::Set(k, v) => { self.cfg.set(k, v); self.cfg.save(); self.apply() }
             // The layout may have changed while the menu was open.
@@ -1936,7 +1936,14 @@ fn other_minimize_mod() -> bool {
     }
 }
 
-fn spawn_launch(f: String, a: String) { std::thread::spawn(move || { com::init(); launch(&f, &a); }); }
+/// Starts something. With Plume Files on, folders and zip files open there instead of in Windows File Explorer.
+fn spawn_launch(f: String, a: String) {
+    std::thread::spawn(move || {
+        com::init();
+        if a.is_empty() { if let Some(p) = com::folder_of(&f).filter(|_| Cfg::load().on(K::FilesOn)) { return crate::files::open(&p) } }
+        launch(&f, &a);
+    });
+}
 /// Position of the Widgets page in the settings window.
 pub const WIDGET_TAB: usize = 4;
 pub const LAYOUT_TAB: usize = 3;

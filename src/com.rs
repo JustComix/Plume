@@ -159,6 +159,32 @@ pub fn make_lnk(at: &std::path::Path, exe: &std::path::Path, args: &str, about: 
 pub fn exists(path: &str) -> bool { unsafe { let w = wide(path); SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None).is_ok() } }
 
 /// Target exe of a shortcut. Empty for Store apps.
+/// The folder or zip file behind something that is about to be started: a path, a shortcut, a Start menu entry or a `shell:` name.
+/// Nothing for programs, and nothing for places that are not on a disk, such as the Recycle Bin.
+pub fn folder_of(what: &str) -> Option<String> {
+    use crate::fmodel::{clean, ext_of, leaf};
+    let there = |p: String| {
+        if !(p.as_bytes().get(1) == Some(&b':') || p.starts_with("\\\\")) { return None }
+        let m = std::fs::metadata(crate::fshell::long(&p)).ok()?;
+        (m.is_dir() || crate::zipdir::is_zip(&p)).then_some(p)
+    };
+    let link = |p: &str| {
+        let (t, a) = lnk(p)?;
+        if !leaf(&t).eq_ignore_ascii_case("explorer.exe") { return there(clean(&t)) }
+        if a.trim().is_empty() { None } else { there(clean(&a)) }
+    };
+    let low = what.trim().to_lowercase();
+    if low.starts_with("shell:") || low.starts_with("::{") {
+        unsafe {
+            let i: IShellItem2 = SHCreateItemFromParsingName(PCWSTR(wide(what.trim()).as_ptr()), None).ok()?;
+            let text = |p: windows::core::Result<PWSTR>| { let p = p.ok()?; let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s };
+            let p = text(i.GetDisplayName(SIGDN_FILESYSPATH)).or_else(|| text(i.GetString(&windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath)))?;
+            return if ext_of(&p).eq_ignore_ascii_case("lnk") { link(&p) } else { there(p) };
+        }
+    }
+    let p = clean(what);
+    if ext_of(&p).eq_ignore_ascii_case("lnk") { link(&p) } else { there(p) }
+}
 pub fn lnk_target(path: &str) -> Option<String> { lnk(path).map(|l| l.0) }
 /// Target exe and arguments of a shortcut.
 pub fn lnk(path: &str) -> Option<(String, String)> {

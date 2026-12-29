@@ -185,11 +185,13 @@ pub struct View {
     pub restore: Option<f32>,
     /// The folder changed while a listing was running.
     pub stale: bool,
+    /// Inside a zip file, where nothing can be changed. A guess from the name until the listing knows.
+    pub zip: bool,
 }
 impl View {
     pub fn new(path: &str, sort: Sort, grid: bool, hidden: bool) -> View {
         View { gen: 0, path: path.into(), back: vec![], fwd: vec![], items: vec![], order: vec![], sel: vec![], focus: 0, anchor: 0, sort, filter: String::new(), deep: false, hidden, grid,
-            scroll: 0., scroll_to: 0., state: State::Loading, want: vec![], reveal: false, restore: None, stale: false }
+            scroll: 0., scroll_to: 0., state: State::Loading, want: vec![], reveal: false, restore: None, stale: false, zip: crate::zipdir::maybe(path) }
     }
     pub fn at(&self, pos: usize) -> Option<&Entry> { self.order.get(pos).map(|i| &self.items[*i as usize]) }
     pub fn full(&self, e: &Entry) -> String { e.full.clone().unwrap_or_else(|| join(&self.path, &e.name)) }
@@ -197,6 +199,8 @@ impl View {
     pub fn count(&self) -> usize { self.order.iter().filter(|i| self.sel[**i as usize]).count() }
     /// Only what is visible counts as selected, so a filter can never hide something that is about to be deleted.
     pub fn picked(&self) -> Vec<&Entry> { self.order.iter().filter(|i| self.sel[**i as usize]).map(|i| &self.items[*i as usize]).collect() }
+    /// Whether this opens as a folder. A zip file does, unless it is itself in a zip file.
+    pub fn enters(&self, e: &Entry) -> bool { e.is_dir() || !self.zip && crate::zipdir::is_zip(&e.name) }
     pub fn paths(&self) -> Vec<String> { self.picked().iter().map(|e| self.full(e)).collect() }
 
     /// Leaves for another folder. `trail` puts the current one in the history.
@@ -205,6 +209,7 @@ impl View {
         // Going up selects the folder just left, so the way back down is one key.
         self.want = if !self.path.is_empty() && same(&parent(&self.path), path) { vec![leaf(&self.path)] } else { vec![] };
         self.path = path.into();
+        self.zip = crate::zipdir::maybe(path);
         self.items.clear();
         self.order.clear();
         self.sel.clear();
@@ -417,6 +422,13 @@ mod tests {
     const S: Sort = Sort { by: By::Name, desc: false, dirs: true };
     fn names(v: &View) -> Vec<&str> { (0..v.order.len()).map(|p| v.at(p).unwrap().name.as_str()).collect() }
 
+    #[test]
+    fn zip_files_open_like_folders() {
+        let mut v = View::new("C:\\x", S, false, false);
+        assert!(!v.zip && v.enters(&e("a.ZIP", false, 1)) && v.enters(&e("d", true, 0)) && !v.enters(&e("a.txt", false, 1)));
+        v.go("C:\\x\\a.zip\\in", true);
+        assert!(v.zip && v.enters(&e("d", true, 0)) && !v.enters(&e("b.zip", false, 1)));
+    }
     #[test]
     fn paths_split_and_join() {
         assert_eq!(parent("C:\\Users\\Me"), "C:\\Users");

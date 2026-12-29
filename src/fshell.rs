@@ -28,7 +28,7 @@ use windows_sys::Win32::Storage::FileSystem as fs;
 /// Answers from the background.
 pub enum Msg {
     /// Folder contents: for which view generation, whether that is all, and what went wrong.
-    List { gen: u64, items: Vec<Entry>, done: bool, err: Option<String> },
+    List { gen: u64, items: Vec<Entry>, done: bool, err: Option<String>, zip: bool },
     /// More search results.
     Found { gen: u64, items: Vec<Entry>, done: bool, scanned: usize },
     Icon { key: IconKey, size: i32, image: Option<Image> },
@@ -48,6 +48,12 @@ pub enum Msg {
     /// Search results that no longer exist.
     Gone { gen: u64, paths: HashSet<String> },
     Note(String),
+    /// Something is being extracted: how far it is, or nothing when it has ended. The flag stops it.
+    Busy { stop: Arc<AtomicBool>, text: Option<String> },
+    /// These came out of a zip file. Goes there if the window still shows that zip.
+    Out { zip: String, made: Vec<String> },
+    /// Copies of files from a zip, ready for the clipboard as it was when they were asked for.
+    Copied { paths: Vec<String>, turn: u32 },
 }
 
 /// Where answers go. Sending also wakes the window.
@@ -88,7 +94,7 @@ fn why(code: u32) -> String {
 }
 
 /// Lets paths go past 260 characters.
-fn long(p: &str) -> String {
+pub fn long(p: &str) -> String {
     if p.starts_with("\\\\?\\") || p.len() < 240 { p.into() } else if let Some(r) = p.strip_prefix("\\\\") { format!("\\\\?\\UNC\\{r}") } else { format!("\\\\?\\{p}") }
 }
 
@@ -124,6 +130,17 @@ fn scan(dir: &str, mut each: impl FnMut(Entry) -> bool) -> Result<(), u32> {
 /// Reads a folder in the background. Long ones show up in parts, ever larger, so a slow disk still shows something soon.
 pub fn list(port: Port, gen: u64, path: String, sort: Sort, live: Arc<AtomicBool>) {
     spawn(move || {
+        if let Some((zip, inner)) = crate::zipdir::locate(&path) {
+            let r = crate::zipdir::open(&zip).and_then(|(z, fresh)| {
+                if fresh && z.skipped > 0 { port.send(Msg::Note(format!("{} with an unsafe name left out of this zip file.", if z.skipped == 1 { "1 item".into() } else { format!("{} items", z.skipped) }))); }
+                z.list(&inner)
+            });
+            if !live.load(SeqCst) { return }
+            let (mut items, err) = match r { Ok(v) => (v, None), Err(e) => (vec![], Some(e)) };
+            items.sort_by(|a, b| compare(a, b, sort));
+            port.send(Msg::List { gen, items, done: true, err, zip: true });
+            return;
+        }
         let start = Instant::now();
         let mut next = Duration::from_millis(120);
         let mut v: Vec<Entry> = vec![];
@@ -135,14 +152,14 @@ pub fn list(port: Port, gen: u64, path: String, sort: Sort, live: Arc<AtomicBool
                     next = start.elapsed() * 2;
                     let mut part = v.clone();
                     part.sort_by(|a, b| compare(a, b, sort));
-                    port.send(Msg::List { gen, items: part, done: false, err: None });
+                    port.send(Msg::List { gen, items: part, done: false, err: None, zip: false });
                 }
             }
             true
         });
         if !live.load(SeqCst) { return }
         v.sort_by(|a, b| compare(a, b, sort));
-        port.send(Msg::List { gen, items: v, done: true, err: r.err().map(why) });
+        port.send(Msg::List { gen, items: v, done: true, err: r.err().map(why), zip: false });
         space(&port, &path);
     });
 }
@@ -159,6 +176,11 @@ pub fn search(port: Port, gen: u64, path: String, words: String, hidden: bool, l
     spawn(move || {
         let words = words.to_lowercase();
         let words: Vec<&str> = words.split_whitespace().collect();
+        if let Some((zip, inner)) = crate::zipdir::locate(&path) {
+            let (items, scanned) = crate::zipdir::open(&zip).map(|(z, _)| z.search(&inner, &words, 20_000)).unwrap_or_default();
+            if live.load(SeqCst) { port.send(Msg::Found { gen, items, done: true, scanned }); }
+            return;
+        }
         let (mut todo, mut batch, mut scanned, mut total) = (std::collections::VecDeque::from([path.clone()]), vec![], 0usize, 0usize);
         let mut sent = Instant::now();
         while let Some(dir) = todo.pop_front() {
@@ -228,9 +250,11 @@ impl Watch {
         let ev = unsafe { CreateEventW(null(), 1, 0, null()) } as isize;
         let stop = Arc::new(AtomicIsize::new(ev));
         spawn(move || unsafe {
+            // For a place in a zip, the zip itself is what can change.
+            let dir = crate::zipdir::locate(&path).map_or_else(|| path.clone(), |z| parent(&z.0));
             // An open watch keeps a USB stick from being ejected, so those refresh when the window gets the focus.
             let h = if removable(&path) { windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE } else {
-                fs::FindFirstChangeNotificationW(wide(&long(&path)).as_ptr(), 0, fs::FILE_NOTIFY_CHANGE_FILE_NAME | fs::FILE_NOTIFY_CHANGE_DIR_NAME | fs::FILE_NOTIFY_CHANGE_SIZE | fs::FILE_NOTIFY_CHANGE_LAST_WRITE | fs::FILE_NOTIFY_CHANGE_ATTRIBUTES)
+                fs::FindFirstChangeNotificationW(wide(&long(&dir)).as_ptr(), 0, fs::FILE_NOTIFY_CHANGE_FILE_NAME | fs::FILE_NOTIFY_CHANGE_DIR_NAME | fs::FILE_NOTIFY_CHANGE_SIZE | fs::FILE_NOTIFY_CHANGE_LAST_WRITE | fs::FILE_NOTIFY_CHANGE_ATTRIBUTES)
             };
             if h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
                 while WaitForMultipleObjects(2, [ev as _, h].as_ptr(), 0, INFINITE) == 1 {
@@ -599,9 +623,10 @@ pub fn open(port: Port, paths: Vec<String>, verb: &'static str) {
     let w = Working::new();
     spawn(move || unsafe {
         let _w = w;
+        let mut tab = false;
         for p in paths {
-            if verb.is_empty() && ext_of(&p).eq_ignore_ascii_case("lnk") {
-                if let Some(t) = crate::com::lnk_target(&p).filter(|t| std::path::Path::new(t).is_dir()) { port.send(Msg::Go { path: t, tab: false }); continue }
+            if verb.is_empty() && (ext_of(&p).eq_ignore_ascii_case("lnk") || p.to_lowercase().starts_with("shell:")) {
+                if let Some(path) = crate::com::folder_of(&p) { port.send(Msg::Go { path, tab }); tab = true; continue }
             }
             let (f, d, v) = (wide(&p), wide(&parent(&p)), wide(verb));
             let mut x: SHELLEXECUTEINFOW = zeroed();
@@ -615,6 +640,78 @@ pub fn open(port: Port, paths: Vec<String>, verb: &'static str) {
             if ShellExecuteExW(&mut x).is_err() { let e = windows_sys::Win32::Foundation::GetLastError(); if e != 1223 { port.send(Msg::Note(format!("{} did not open: {}", leaf(&p), why(e)))); } }
         }
     });
+}
+
+/// What to do with things from a zip file.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Take { /// Into a new folder next to the zip.
+    Beside, /// Into a folder the person chooses.
+    Ask, /// Copies, to look at.
+    Open(bool), /// Copies, for the clipboard.
+    Copy }
+/// Takes things out of a zip file in the background. A zip file itself stands for everything in it.
+pub fn unzip(port: Port, paths: Vec<String>, how: Take) {
+    use crate::zipdir as z;
+    let (w, turn) = (Working::new(), clip_turn());
+    spawn(move || {
+        let _w = w;
+        let stop = Arc::new(AtomicBool::new(false));
+        let r = (|| -> Result<(), String> {
+            let (zip, _) = paths.first().and_then(|p| z::locate(p)).ok_or("This zip file does not exist anymore.")?;
+            let picks: Vec<String> = paths.iter().filter_map(|p| p.get(zip.len() + 1..)).filter(|p| !p.is_empty()).map(String::from).collect();
+            let look = matches!(how, Take::Open(_) | Take::Copy);
+            if matches!(how, Take::Open(_)) && paths.iter().any(|p| z::runs(p)) { return Err("Programs, scripts and links do not start from inside a zip file. Extract it first.".into()) }
+            let (all, _) = z::open(&zip)?;
+            // A zip from inside another one is only a copy that goes away again, so nothing is put next to it.
+            let dest = if look { z::copy_room()? } else if how == Take::Ask || z::passing(&zip) { match choose_folder(port.h, &if z::passing(&zip) { String::new() } else { parent(&zip) })? { Some(d) => d, None => return Ok(()) } } else { parent(&zip) };
+            // One folder stays one folder. Loose items get a folder around them, except where the person chose both the items and the place.
+            let alone = if picks.is_empty() { all.only_folder().is_some() } else { picks.len() == 1 && all.is_dir(&picks[0]) };
+            let stem = z::stem(&zip);
+            let around = (!look && !alone && (picks.is_empty() || how != Take::Ask)).then_some(stem.as_str());
+            let (word, name) = (if look { "Opening" } else { "Extracting" }, if picks.len() == 1 { leaf(&picks[0]) } else { leaf(&zip) });
+            let (start, mut said) = (Instant::now(), Instant::now());
+            let o = all.extract(&picks, &dest, around, &stop, &mut |done, all| {
+                if start.elapsed() < Duration::from_millis(400) || said.elapsed() < Duration::from_millis(150) { return }
+                said = Instant::now();
+                port.send(Msg::Busy { stop: stop.clone(), text: Some(format!("{word} {name}: {} of {}", size_text(done), size_text(all.max(done)))) });
+            });
+            port.send(Msg::Busy { stop: stop.clone(), text: None });
+            let bad = o.bad.first().map(|(n, e)| if o.bad.len() == 1 { format!("\"{n}\" could not be extracted: {e}.") } else { format!("{} items could not be extracted. The first is \"{n}\": {e}.", o.bad.len()) });
+            if look {
+                if o.stopped { return Ok(()) }
+                if let Some(e) = o.err.or(bad) { return Err(e) }
+                if how == Take::Copy { port.send(Msg::Copied { paths: o.made, turn }); return Ok(()) }
+                let Take::Open(mut tab) = how else { return Ok(()) };
+                let (zips, files): (Vec<String>, Vec<String>) = o.made.into_iter().partition(|p| z::is_zip(p));
+                for path in zips { port.send(Msg::Go { path, tab }); tab = true }
+                if files.is_empty() { return Ok(()) }
+                // Read-only, so a program says so at once instead of losing changes in a copy.
+                for p in &files { if let Ok(m) = std::fs::metadata(long(p)) { let mut m = m.permissions(); m.set_readonly(true); let _ = std::fs::set_permissions(long(p), m); } }
+                port.send(Msg::Note("Opened as a copy to look at. To change it, extract it first.".into()));
+                open(port.clone(), files, "");
+                return Ok(());
+            }
+            let err = o.err.or_else(|| if o.stopped { Some(if o.made.is_empty() { "Stopped. Nothing was extracted.".into() } else { "Stopped. What was extracted so far is still there.".into() }) } else { bad });
+            let undo = (!o.made.is_empty()).then(|| Undo { what: format!("extracting {}", if o.files == 1 { "1 file".into() } else { format!("{} files", o.files) }), job: Job::Recycle(o.made.clone()), left: 0 });
+            if err.is_none() || !o.stopped { port.send(Msg::Out { zip, made: o.made.clone() }); }
+            port.send(Msg::Done(Outcome { made: o.made, undo, err, ..Default::default() }));
+            Ok(())
+        })();
+        if let Err(e) = r { port.send(Msg::Note(e)); }
+    });
+}
+/// Lets the person choose a folder. Nothing when they cancel.
+fn choose_folder(h: H, start: &str) -> Result<Option<String>, String> {
+    unsafe {
+        let say = |e: windows::core::Error| e.message().trim().to_string();
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(say)?;
+        d.SetOptions(d.GetOptions().map_err(say)? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR).map_err(say)?;
+        let _ = d.SetTitle(windows::core::w!("Extract to"));
+        let _ = d.SetOkButtonLabel(windows::core::w!("Extract here"));
+        if let Ok(i) = item(start) { let _ = d.SetFolder(&i); }
+        if d.Show(Some(hwnd(h))).is_err() { return Ok(None) }
+        Ok(d.GetResult().ok().and_then(|i| item_path(&i)))
+    }
 }
 
 /// Runs a command that Windows wants to finish on its own thread, with a message loop.
