@@ -11,7 +11,7 @@ use crate::{com, online, wins};
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum StartOp { Add, Style(i32), Move(i32), Remove }
 #[derive(Clone, PartialEq, Debug)]
-enum Act { StartLook(usize), StartWid(StartOp, usize), StartOpen, Tab(usize), Theme(usize), Look(usize), Undo, File(String), SaveTheme, Slider(usize), Toggle(usize), Pick(usize), PickBar, FindEnd, Default(usize), ThemeName(String), ThemeDel(String), Licenses, Option(usize, i32), Color(usize), Sv, Hue, Alpha, Swatch(u32), Chip(Option<(usize, usize)>, String), Unchip(usize, usize), Update, Play(usize), Sys(usize), Reset, Bar, Folder, Block, Add(usize), Sel(u32), Del(u32), City, Search, Place(usize), Pace(usize, i32), TrayAt(usize, usize), TrayUp(usize, bool), AlignTo(u32), Align(u32), RunAdd, RunDel(usize), Name(usize) }
+enum Act { StartLook(usize), StartWid(StartOp, usize), StartOpen, Tab(usize), Theme(usize), Look(usize), Undo, File(String), SaveTheme, Slider(usize), Toggle(usize), Pick(usize), PickBar, FindEnd, Default(usize), ThemeName(String), ThemeDel(String), Licenses, Option(usize, i32), Color(usize), Sv, Hue, Alpha, Swatch(u32), Chip(Option<(usize, usize)>, String), Unchip(usize, usize), Update, Play(usize), Sys(usize), Reset, Bar, Folder, Block, Add(usize), Sel(u32), Del(u32), City, Search, Place(usize), Pace(usize, i32), TrayAt(usize, usize), TrayUp(usize, bool), AlignTo(u32), Align(u32), RunAdd, RunDel(usize), Name(usize), EditStart }
 
 const TABS: &[(&str, &str)] = &[("\u{E790}", "Themes"), ("\u{E75A}", "Bar"), ("\u{E71D}", "Icons"), ("\u{E80A}", "Layout"), ("\u{F158}", "Widgets"), ("\u{E805}", "Animations"), ("\u{E700}", "Start and menus"), ("\u{E737}", "Windows"), ("\u{E713}", "Behavior"), ("\u{E8B7}", "Files")];
 /// The page about the file explorer.
@@ -21,14 +21,14 @@ const PAGES: [Option<Page>; 10] = [None, Some(Page::Bar), Some(Page::Icons), Non
 const W0: usize = 10_000;
 /// Names in a list of fonts are drawn in the font they stand for.
 fn in_face(list: &[&str], i: usize, size: f32) -> Font { Font { face: if list.len() == crate::fonts::NAMES.len() { i as u8 } else { 0 }, ..font(size) } }
-const BG: u32 = 0xFF17181D;
-const SIDE: u32 = 0xFF121317;
-const CARD: u32 = 0xFF1F2127;
-const LINE: u32 = 0x14FFFFFF;
-const TX: u32 = 0xFFECEDF1;
-const DIM: u32 = 0xFF9A9DA8;
-const AC: u32 = 0xFF8AB4FF;
-const FIELD: u32 = 0xFF2B2E36;
+pub const BG: u32 = 0xFF17181D;
+pub const SIDE: u32 = 0xFF121317;
+pub const CARD: u32 = 0xFF1F2127;
+pub const LINE: u32 = 0x14FFFFFF;
+pub const TX: u32 = 0xFFECEDF1;
+pub const DIM: u32 = 0xFF9A9DA8;
+pub const AC: u32 = 0xFF8AB4FF;
+pub const FIELD: u32 = 0xFF2B2E36;
 
 const PERS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 const ADV: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
@@ -73,7 +73,7 @@ pub fn run_settings() {
     run(&mut u);
 }
 
-fn bar() -> H { unsafe { FindWindowW(wide(BAR).as_ptr(), std::ptr::null()) as H } }
+pub fn bar() -> H { unsafe { FindWindowW(wide(BAR).as_ptr(), std::ptr::null()) as H } }
 
 // Asked on every redraw, so remember the answer.
 thread_local! { static STARTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
@@ -103,7 +103,7 @@ fn sys_set(i: usize, on: bool) {
     }
 }
 
-fn to_hsv(c: u32) -> (f32, f32, f32) {
+pub fn to_hsv(c: u32) -> (f32, f32, f32) {
     let f = |s: u32| ((c >> s) & 255) as f32 / 255.;
     let (r, g, b) = (f(16), f(8), f(0));
     let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
@@ -317,6 +317,7 @@ impl Ui {
                 cv.text(R::new(b.x + 12. * s, b.y, b.w - 40. * s, b.h), c[v as usize], in_face(c, v as usize, 13. * s), TX, 0, 1);
                 cv.text(R::new(b.x + b.w - 28. * s, b.y, 16. * s, b.h), "\u{E70D}", glyph(10. * s), DIM, 1, 1);
                 self.zones.push((b, Act::Pick(i)));
+                if i == K::StartIcon as usize { self.button(cv, R::new(b.x - 66. * s, b.y, 58. * s, 32. * s), "Edit", Act::EditStart) }
                 if m.page == Page::Anim && m.group == "Icons" && m.key != "hover_fx" || matches!(m.key, "bar_fx" | "minimize_fx") {
                     let p = R::new(b.x - 40. * s, b.y, 32. * s, 32. * s);
                     cv.rrect(p, 7. * s, if self.hot(p) { 0xFF363A45 } else { FIELD });
@@ -369,7 +370,7 @@ impl Ui {
         if startup {
             self.button(cv, R::new(x, *y, 190. * s, 34. * s), "Reset all settings", Act::Reset);
             self.button(cv, R::new(x + 202. * s, *y, 190. * s, 34. * s), "Open Plume folder", Act::Folder);
-            self.button(cv, R::new(x + 404. * s, *y, 150. * s, 34. * s), "Font licenses", Act::Licenses);
+            self.button(cv, R::new(x + 404. * s, *y, 150. * s, 34. * s), "Licenses", Act::Licenses);
             *y += 54. * s;
         }
     }
@@ -788,7 +789,16 @@ impl Ui {
             for (k, t) in c.iter().enumerate().skip(top).take(rows) {
                 let q = R::new(r.x + 5. * s, r.y + (5. + 32. * (k - top) as f32) * s, r.w - if long { 20. } else { 10. } * s, 32. * s);
                 if self.hot(q) { cv.rrect(q, 6. * s, 0x1CFFFFFF) }
-                cv.text(R::new(q.x + 10. * s, q.y, q.w - 34. * s, q.h), t, in_face(c, k, 13. * s), if self.val(i) == k as i32 { AC } else { TX }, 0, 1);
+                let mut left = 10. * s;
+                if i == K::StartIcon as usize {
+                    // Each symbol beside its name.
+                    let (at, z, col) = ((q.x + 18. * s, q.y + q.h / 2.), 18. * s, TX);
+                    if k < 6 { crate::looks::classic(cv, k as i32, at, z * 0.78, z * 0.78, 0., s * 0.6, col) }
+                    else if let Some(im) = crate::looks::symbol(t, z.round() as i32) { cv.image(&im, Blit { ink: col, ..Blit::at(at.0.round(), at.1.round(), im.w as f32, im.h as f32) }) }
+                    else { cv.text(R::new(at.0 - z, q.y, z * 2., q.h), "\u{E70F}", glyph(13. * s), col, 1, 1) }
+                    left = 36. * s;
+                }
+                cv.text(R::new(q.x + left, q.y, q.w - left - 24. * s, q.h), t, in_face(c, k, 13. * s), if self.val(i) == k as i32 { AC } else { TX }, 0, 1);
                 if self.val(i) == k as i32 { cv.text(R::new(q.x + q.w - 24. * s, q.y, 16. * s, q.h), "\u{E73E}", glyph(12. * s), AC, 1, 1) }
                 self.zones.push((q, Act::Option(i, k as i32)));
             }
@@ -911,6 +921,9 @@ impl Ui {
             Act::Slider(_) | Act::Sv | Act::Hue | Act::Alpha | Act::PickBar => { self.drag = Some(a); unsafe { SetCapture(self.h as _); } self.drag_to() }
             Act::Toggle(i) => { self.change(i, 1 - self.val(i)); self.commit() }
             Act::Pick(i) => { self.pick = Some(i); self.pick_top = (self.val(i).max(0) as usize).saturating_sub(5) }
+            Act::EditStart => crate::iconed::open("start"),
+            // The editor picks "Custom" itself once there is a picture.
+            Act::Option(i, v) if i == K::StartIcon as usize && matches!(META[i].kind, Kind::Choice(c) if c[v as usize] == crate::looks::CUSTOM) && self.cfg.start_pic.is_empty() => { self.pick = None; crate::iconed::open("start") }
             Act::Option(i, v) => { self.pick = None; self.change(i, v); self.commit(); if self.meta(i).page == Page::Anim { self.play(i) } }
             Act::Color(i) => { self.color = Some(i); self.hsv = to_hsv(self.val(i) as u32) }
             Act::Swatch(c) => if let Some(i) = self.color { let a = match self.val(i) as u32 >> 24 { 0 => 0xff000000, a => a << 24 }; self.change(i, (c | a) as i32); self.hsv = to_hsv(c); self.commit() },
@@ -934,8 +947,8 @@ impl Ui {
                 if q == IDOK { self.note = if std::fs::remove_file(dir().join("themes").join(format!("{n}.txt"))).is_ok() { format!("{n} deleted") } else { "Could not delete the theme".into() }; self.scan() }
             }
             Act::Licenses => {
-                let f = std::env::temp_dir().join("Plume font licenses.txt");
-                if std::fs::write(&f, crate::fonts::LICENSES).is_ok() { launch(&f.to_string_lossy(), ""); }
+                let f = std::env::temp_dir().join("Plume licenses.txt");
+                if std::fs::write(&f, format!("{}\n\n{}", crate::fonts::LICENSES, crate::looks::LICENSE)).is_ok() { launch(&f.to_string_lossy(), ""); }
             }
             Act::Sys(i) => sys_set(i, !sys_get(i)),
             Act::Reset => {
@@ -1089,7 +1102,13 @@ impl Handler for Ui {
                 self.dirty = true;
             }
             // The file explorer has some of its options in its own window too.
-            M_RELOAD => { let d = Cfg::load(); for i in 0..META.len() { if META[i].page == Page::Files { self.cfg.set_at(i, d.at(i)) } } self.dirty = true }
+            // Plume Files and the icon editor save choices of their own, which this window must not put back.
+            M_RELOAD => {
+                let mut d = Cfg::load();
+                for i in 0..META.len() { if META[i].page == Page::Files || i == K::StartIcon as usize { self.cfg.set_at(i, d.at(i)); if let Some(o) = &mut self.undo { o.set_at(i, d.at(i)) } } }
+                self.cfg.take_pins(&mut d);
+                self.dirty = true
+            }
             M_START => { self.find.clear(); self.tab = e.wp.min(TABS.len() - 1); self.scroll = 0.; self.target = 0.; self.dirty = true }
             WM_KEYDOWN => match e.wp as u16 { VK_ESCAPE => { if self.city.is_none() && self.naming.is_none() && self.theme.is_none() && self.pick.is_none() && self.color.is_none() { self.find.clear() } self.city = None; self.naming = None; self.theme = None; self.pick = None; self.color = None; self.dirty = true } VK_NEXT => { self.target = (self.target + 400. * self.s).min(self.max); self.dirty = true } VK_PRIOR => { self.target = (self.target - 400. * self.s).max(0.); self.dirty = true } _ => {} },
             WM_SIZE => { let (w, h) = ((e.lp & 0xffff) as i32, (e.lp >> 16 & 0xffff) as i32); if w > 0 && h > 0 { self.cv = Canvas::new(w, h); self.draw() } }

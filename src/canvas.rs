@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ptr::null_mut;
 
 /// Premultiplied pixels. `small` holds ready-made reductions, so icons stay crisp at rest and while they grow.
+#[derive(Clone)]
 pub struct Image { pub w: i32, pub h: i32, pub px: Vec<u32>, pub small: Vec<Image> }
 
 #[derive(Clone, Copy)]
@@ -30,7 +31,7 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let f = |s: u32| { let (x, y) = (((a >> s) & 255) as f32, ((b >> s) & 255) as f32); ((x + (y - x) * t) as u32) << s };
     f(0) | f(8) | f(16) | f(24)
 }
-fn premul(c: u32, cov: f32) -> u32 {
+pub fn premul(c: u32, cov: f32) -> u32 {
     let a = (c >> 24) as f32 * cov;
     let k = a / 255.;
     let f = |s: u32| ((((c >> s) & 255) as f32 * k + 0.5) as u32) << s;

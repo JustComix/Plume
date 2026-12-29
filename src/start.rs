@@ -28,7 +28,9 @@ struct Drag { from: (f32, f32), at: usize, on: bool }
 
 pub struct Start {
     pub layer: Layer, pub apps: Apps, pub rev: Reveal, q: String, rows: Vec<usize>, sel: Hit, pub hover: Hit, mouse: (f32, f32), scroll: [f32; 2], target: [f32; 2], power: bool, all: bool,
-    pins: Vec<Pin>, drag: Option<Drag>, cal: i32, icons: HashMap<String, Option<Rc<Image>>>, rx: Receiver<Load>, tx: Sender<(String, String)>, s: f32,
+    pins: Vec<Pin>, drag: Option<Drag>, cal: i32, icons: HashMap<String, Option<Rc<Image>>>, rx: Receiver<Load>, tx: Sender<Ask>,
+    /// Icons someone chose for pinned apps, by what the pin starts.
+    looks: HashMap<String, String>, text: u32, s: f32,
 }
 const POWER: [(&str, &str); 5] = [("\u{E72E}", "Lock"), ("\u{E708}", "Sleep"), ("\u{F3B1}", "Sign out"), ("\u{E777}", "Restart"), ("\u{E7E8}", "Shut down")];
 const GRID_H: f32 = 94.;
@@ -37,13 +39,17 @@ const HEAD_H: f32 = 34.;
 const LEAST: f32 = 0.6;
 const MOST: f32 = 0.9;
 
+/// One icon for the worker to fetch.
+struct Ask { id: String, exe: String, look: String, text: u32 }
+fn looks(cfg: &Cfg) -> HashMap<String, String> { cfg.pins.iter().filter(|p| !p.look.is_empty()).map(|p| (p.launch.clone(), p.look.clone())).collect() }
+
 impl Start {
     pub fn new(cfg: &Cfg, data: &Data, apps: Apps, s: f32, dir: (f32, f32), notify: H, place: impl Fn(f32, f32) -> (f32, f32)) -> Start {
         let (w, h) = (cfg.f(K::StartW) * s, cfg.f(K::StartH) * s);
         let (x, y) = place(w, h);
         let p = PAD * s;
         let layer = Layer::new("PlumePopup", 0, (x - p) as i32, (y - p) as i32, (w + 2. * p) as i32, (h + 2. * p) as i32);
-        let (tx, req) = channel::<(String, String)>();
+        let (tx, req) = channel::<Ask>();
         let (out, rx) = channel();
         // One worker reads the app list and icons, and ends when the menu closes.
         std::thread::spawn(move || {
@@ -51,16 +57,18 @@ impl Start {
             let ping = || unsafe { PostMessageW(notify as _, M_APPS, 0, 0); };
             if out.send(Load::Apps(crate::com::all_apps())).is_err() { return }
             ping();
-            for (id, exe) in req {
+            for Ask { id, exe, look, text } in req {
                 let px = (40. * s) as i32;
-                let im = crate::com::icon(&id, px).or_else(|| if exe.is_empty() { None } else { crate::com::icon(&exe, px) }).map(|i| i.with_sizes(&[(24. * s) as i32]));
+                let own = |px: i32| crate::com::icon(&id, px).or_else(|| if exe.is_empty() { None } else { crate::com::icon(&exe, px) });
+                let chosen = crate::looks::Look::parse(&look).and_then(|l| crate::looks::render(&l, px, text, (0, 0), own, crate::looks::load));
+                let im = chosen.or_else(|| own(px)).map(|i| i.with_sizes(&[(24. * s) as i32]));
                 if out.send(Load::Icon(id, im)).is_err() { return }
                 ping()
             }
         });
         let mut m = Start {
             layer, apps, rev: Reveal { t: 0., kind: cfg.get(K::MenuFx), dir }, q: String::new(), rows: vec![], sel: Hit::None, hover: Hit::None, mouse: (-1., -1.), scroll: [0.; 2], target: [0.; 2], power: false, all: false,
-            pins: cfg.start_apps().to_vec(), drag: None, cal: 0, icons: HashMap::new(), rx, tx, s,
+            pins: cfg.start_apps().to_vec(), drag: None, cal: 0, icons: HashMap::new(), rx, tx, looks: looks(cfg), text: cfg.color(K::MenuText), s,
         };
         if m.rev.kind == 0 { m.rev.t = 1. }
         m.draw(cfg, data);
@@ -78,6 +86,9 @@ impl Start {
     /// Takes over what was pinned, moved or removed while the menu is open.
     pub fn refresh(&mut self, cfg: &Cfg) {
         self.pins = cfg.start_apps().to_vec();
+        let (new, text) = (looks(cfg), cfg.color(K::MenuText));
+        self.icons.retain(|k, _| new.get(k) == self.looks.get(k) && (text == self.text || !new.contains_key(k)));
+        (self.looks, self.text) = (new, text);
         self.hover = Hit::None;
         self.settle(cfg);
     }
@@ -101,7 +112,7 @@ impl Start {
     }
     /// The app behind a tile, as a pin.
     fn app(&self, h: Hit) -> Option<Pin> {
-        let of = |i: usize| self.apps.get(i).map(|a| Pin { name: a.0.clone(), launch: a.1.clone(), exe: String::new() });
+        let of = |i: usize| self.apps.get(i).map(|a| Pin { name: a.0.clone(), launch: a.1.clone(), exe: String::new(), look: String::new() });
         match h { Hit::Row(i) => self.rows.get(i).and_then(|r| of(*r)), Hit::App(i) => of(i), Hit::Pin(i) => self.pins.get(i).cloned(), _ => None }
     }
     /// Searching adds two fallbacks after the matches: run the text, or look it up on the web.
@@ -290,7 +301,7 @@ impl Start {
                         match self.icons.get(id) {
                             Some(Some(im)) => c.image(im, Blit { alpha: if away { 0.25 } else { 1. }, ..Blit::at(ic.0.round(), ic.1.round(), isz, isz) }),
                             Some(None) => {}
-                            None => { self.icons.insert(id.into(), None); let _ = self.tx.send((id.into(), exe.into())); }
+                            None => { self.icons.insert(id.into(), None); let _ = self.tx.send(Ask { id: id.into(), exe: exe.into(), look: self.looks.get(id).cloned().unwrap_or_default(), text: self.text }); }
                         }
                         name
                     };
@@ -526,7 +537,7 @@ mod tests {
     }
     #[test]
     fn edits_keep_the_bar_out_of_it() {
-        let pin = |n: &str| Pin { name: n.into(), launch: n.into(), exe: String::new() };
+        let pin = |n: &str| Pin { name: n.into(), launch: n.into(), exe: String::new(), look: String::new() };
         let names = |c: &Cfg| c.start_apps().iter().map(|p| p.name.clone()).collect::<String>();
         let mut c = Cfg::default();
         c.pins = vec![pin("A"), pin("B")];

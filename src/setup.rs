@@ -64,9 +64,15 @@ pub fn upgrade_start() {
 /// True for a file such as "Plume-Setup.exe" or "Plume-Setup (1).exe".
 pub fn is_setup() -> bool { std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase().contains("setup"))).unwrap_or(false) }
 
+/// There can be an icon editor for each app.
+fn close_editors() {
+    let mut h = null_mut();
+    for _ in 0..50 { unsafe { h = FindWindowExW(null_mut(), h, wide(ICON).as_ptr(), std::ptr::null()); if h.is_null() { return } PostMessageW(h, WM_CLOSE, 0, 0); } }
+}
 /// Closes a running bar and settings window, and waits for the Windows taskbar to come back.
 fn stop() -> bool {
     for _ in 0..80 {
+        close_editors();
         let (b, s) = unsafe { (FindWindowW(wide(BAR).as_ptr(), std::ptr::null()), FindWindowW(wide(SETTINGS).as_ptr(), std::ptr::null())) };
         if b.is_null() && s.is_null() { std::thread::sleep(Duration::from_millis(300)); return true }
         unsafe { if !b.is_null() { PostMessageW(b, M_QUIT, 0, 0); } if !s.is_null() { PostMessageW(s, WM_CLOSE, 0, 0); } }
@@ -165,6 +171,7 @@ pub fn swap(data: &[u8], version: &str) -> Result<(), String> {
     wins::restore_native();
     // A settings window of the new version would keep running without its bar.
     unsafe { let h = FindWindowW(wide(SETTINGS).as_ptr(), std::ptr::null()); if !h.is_null() { PostMessageW(h, WM_CLOSE, 0, 0); } }
+    close_editors();
     if !back() { return Err("The new version did not start, and the old one could not be put back. Run Plume-Setup.exe again to repair it. Your settings are safe.".into()) }
     let _ = start();
     Err("The new version did not start, so the old one is back.".into())
@@ -190,7 +197,7 @@ pub fn uninstall() {
     }
     tidy();
     for f in FILES { let _ = std::fs::remove_file(dir.join(f)); }
-    for d in ["pins", "themes"] { let _ = std::fs::remove_dir_all(dir.join(d)); }
+    for d in ["pins", "themes", "icons"] { let _ = std::fs::remove_dir_all(dir.join(d)); }
     say("Plume was removed.", "Uninstall Plume", MB_ICONINFORMATION);
     // A running program cannot delete itself, so a hidden command does it a moment later. The folder goes only if it is empty.
     use std::os::windows::process::CommandExt;

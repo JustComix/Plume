@@ -77,7 +77,8 @@ settings! {
     Text, "text", "Text and symbol color", Icons, "Text", Color, 0xFFF1F2F6u32;
     Font, "font", "Font", Icons, "Text", Choice(crate::fonts::NAMES), 0;
     FontSize, "font_size", "Text size", Icons, "Text", Slider(9, 24, "px"), 13;
-    StartIcon, "start_icon", "Start button symbol", Icons, "Text", Choice(&["Windows", "Grid", "Ring", "Star", "Heart", "Flag"]), 0;
+    StartIcon, "start_icon", "Start button symbol", Icons, "Text", Choice(&["Windows", "Grid", "Ring", "Star", "Heart", "Flag",
+        "Four circles", "Diamonds", "Lotus", "Rocket", "Planet", "Moon", "Sun", "Feather", "Cat", "Dog", "Paw", "Ghost", "Alien", "Robot", "Crown", "Lightning", "Fire", "Snowflake", "Leaf", "Tree", "Mountains", "Cloud", "Butterfly", "Fish", "Bird", "Sparkle", "Diamond", "Hexagon", "Infinity", "Compass", "House", "Power", "Anchor", "Coffee", "Smiley", "Skull", "Shield", "Sword", "Puzzle", "Cube", "Globe", "Custom"]), 0;
     Indicator, "indicator", "Running indicator", Icons, "Indicator", Choice(&["None", "Dots", "Line", "Pill", "Glow", "Ring"]), 3;
     IndColor, "indicator_color", "Indicator color", Icons, "Indicator", Color, 0xFF8AB4FFu32;
     IndAuto, "indicator_auto", "Match each icon's color", Icons, "Indicator", Toggle, 0;
@@ -336,7 +337,9 @@ const TN: [&str; 3] = ["menu", "bar", "off"];
 pub struct TrayItem { pub id: String, pub at: usize, pub label: String, pub exe: String }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Pin { pub name: String, pub launch: String, pub exe: String }
+pub struct Pin { pub name: String, pub launch: String, pub exe: String,
+    /// The icon someone chose for it, as written by `looks`. Empty for its own icon.
+    pub look: String }
 
 #[derive(Clone)]
 pub struct Cfg {
@@ -344,6 +347,9 @@ pub struct Cfg {
     pub zones: [Vec<String>; 3],
     pub pins: Vec<Pin>,
     pub has_pins: bool,
+    /// Chosen pictures of the Start button (in use while its symbol is "Custom") and of the Files button.
+    pub start_pic: String,
+    pub files_pic: String,
     /// Apps pinned inside the Start menu. Until these are changed once, the bar's pins stand in.
     pub start_pins: Vec<Pin>,
     pub has_start_pins: bool,
@@ -363,6 +369,8 @@ impl Default for Cfg {
             zones: [z("start"), z("apps"), z("line,tray,status,clock")],
             pins: vec![],
             has_pins: false,
+            start_pic: String::new(),
+            files_pic: String::new(),
             start_pins: vec![],
             has_start_pins: false,
             start_widgets: vec![(CLOCK, 0)],
@@ -399,6 +407,8 @@ impl Cfg {
     pub fn take_pins(&mut self, d: &mut Cfg) {
         self.pins = std::mem::take(&mut d.pins);
         self.has_pins = d.has_pins;
+        self.start_pic = std::mem::take(&mut d.start_pic);
+        self.files_pic = std::mem::take(&mut d.files_pic);
         self.start_pins = std::mem::take(&mut d.start_pins);
         self.has_start_pins = d.has_start_pins;
     }
@@ -406,6 +416,7 @@ impl Cfg {
     /// Themes and the ini file share this format. Values are clamped, unknown keys ignored, nothing is executed.
     pub fn apply(&mut self, text: &str) {
         let (mut pins_reset, mut start_reset) = (false, false);
+        let look = |t: &str| crate::looks::Look::parse(t).map(|l| l.line()).unwrap_or_default();
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with(';') { continue }
@@ -415,13 +426,15 @@ impl Cfg {
                 if !pins_reset { self.pins.clear(); pins_reset = true }
                 let mut p = v.split('|').map(String::from);
                 if let (Some(name), Some(launch), Some(exe)) = (p.next(), p.next(), p.next()) {
-                    if !launch.is_empty() { self.pins.push(Pin { name, launch, exe }) }
+                    if !launch.is_empty() { self.pins.push(Pin { name, launch, exe, look: p.next().map(|l| look(&l)).unwrap_or_default() }) }
                 }
             } else if k == "start_pin" || k == "start_pins_saved" {
                 self.has_start_pins = true;
                 if !start_reset { self.start_pins.clear(); start_reset = true }
                 let p: Vec<&str> = v.split('|').collect();
-                if let [name, launch, exe] = p[..] { if !launch.is_empty() && self.start_pins.len() < MAX_START_PINS { self.start_pins.push(Pin { name: name.into(), launch: launch.into(), exe: exe.into() }) } }
+                if let [name, launch, exe] = p[..] { if !launch.is_empty() && self.start_pins.len() < MAX_START_PINS { self.start_pins.push(Pin { name: name.into(), launch: launch.into(), exe: exe.into(), look: String::new() }) } }
+            } else if k == "start_pic" { self.start_pic = look(v)
+            } else if k == "files_pic" { self.files_pic = look(v)
             } else if k == "start_widgets" {
                 self.start_widgets.clear();
                 for (n, st) in v.split(',').filter_map(|w| w.trim().split_once(':')) {
@@ -538,8 +551,9 @@ impl Cfg {
         for w in &self.widgets { s += &w.line() }
         for t in &self.tray { s += &format!("tray_icon = {}|{}|{}|{}\n", t.id, TN[t.at], t.label.replace(['|', '\n', '\r'], " "), t.exe) }
         if let Some((a, b)) = self.loc { s += &format!("city = {}|{a}|{b}\n", self.city.replace(['|', '\n'], " ")) }
+        for (k, v) in [("start_pic", &self.start_pic), ("files_pic", &self.files_pic)] { if !v.is_empty() { s += &format!("{k} = {v}\n") } }
         if self.has_pins { s += "pins_saved = 1\n" }
-        for p in &self.pins { s += &format!("pin = {}|{}|{}\n", p.name.replace(['|', '\n'], " "), p.launch, p.exe) }
+        for p in &self.pins { s += &format!("pin = {}|{}|{}{}{}\n", p.name.replace(['|', '\n'], " "), p.launch, p.exe, if p.look.is_empty() { "" } else { "|" }, p.look) }
         s
     }
     pub fn load() -> Cfg {
@@ -570,11 +584,15 @@ pub const THEMES: &[(&str, &str)] = &[
 
 /// Applying a theme resets the look to defaults first, but keeps behavior, layout and pins.
 pub fn apply_theme(cfg: &mut Cfg, text: &str) {
+    // The picture on the Start button is the person's own, so it stays when they had one.
+    let custom = |c: &Cfg| matches!(META[K::StartIcon as usize].kind, Choice(l) if l[c.get(K::StartIcon) as usize] == crate::looks::CUSTOM);
+    let (own, start) = (custom(cfg) && !cfg.start_pic.is_empty(), cfg.get(K::StartIcon));
     let base = Cfg::default().to_theme();
     cfg.apply(&base);
     let mut only_look = cfg.clone();
     only_look.apply(text);
     cfg.v = only_look.v;
+    if own { cfg.set(K::StartIcon, start) } else if custom(cfg) && cfg.start_pic.is_empty() { cfg.set(K::StartIcon, 0) }
 }
 
 #[cfg(test)]
@@ -615,7 +633,9 @@ mod tests {
         c.zones[0] = vec!["clock".into(), "start".into()];
         c.zones[2].retain(|w| w != "clock");
         c.has_pins = true;
-        c.pins.push(Pin { name: "A".into(), launch: "C:\\a b.lnk".into(), exe: "c:\\a.exe".into() });
+        c.pins.push(Pin { name: "A".into(), launch: "C:\\a b.lnk".into(), exe: "c:\\a.exe".into(), look: "sym:Rocket;solid;FF8800;circle;102030;80".into() });
+        c.files_pic = "pic:0123456789abcdef;gray;8AB4FF;none;2B2E37;100".into();
+        c.start_pic = "own;tint;00FF00;none;2B2E37;100".into();
         let mut w = Widget::new(7, CLOCK, -300, 40);
         w.set(wf::STYLE, 2);
         w.set(wf::BG, 0x80010203u32 as i32);
@@ -631,10 +651,11 @@ mod tests {
         assert_eq!(c.v, d.v);
         assert_eq!(c.zones, d.zones);
         assert_eq!(c.pins, d.pins);
+        assert_eq!((&c.start_pic, &c.files_pic), (&d.start_pic, &d.files_pic));
     }
     #[test]
     fn start_menu_contents_survive_saving_and_themes() {
-        let pin = |n: &str| Pin { name: n.into(), launch: format!("shell:AppsFolder\\{n}"), exe: String::new() };
+        let pin = |n: &str| Pin { name: n.into(), launch: format!("shell:AppsFolder\\{n}"), exe: String::new(), look: String::new() };
         let mut c = Cfg::default();
         c.pins.push(pin("Bar"));
         assert_eq!(c.start_apps(), &[pin("Bar")]);
@@ -654,6 +675,30 @@ mod tests {
         assert!(d.has_start_pins && d.start_apps().is_empty() && d.start_widgets.is_empty());
         d.apply("start_widgets = clock:99, evil:1, clock:0, timer:0,launch:0");
         assert_eq!(d.start_widgets, vec![(CLOCK, 3)]);
+    }
+    #[test]
+    fn chosen_icons_from_older_and_damaged_files() {
+        let mut c = Cfg::default();
+        // Before 0.8 a pin had three fields. Later ones may add more.
+        c.apply("pin = A|a.exe|a.exe\npin = B|b.exe|b.exe|sym:Rocket;original;8AB4FF;none;2B2E37;100|new\npin = C|c.exe|c.exe|pic:..\\x;0\npin = D|d.exe|d.exe|\nstart_pic = nonsense");
+        assert_eq!(c.pins.iter().map(|p| p.look.as_str()).collect::<Vec<_>>(), ["", "sym:Rocket;original;8AB4FF;none;2B2E37;100", "", ""]);
+        assert_eq!(c.start_pic, "");
+        assert!(c.to_ini().contains("pin = A|a.exe|a.exe\n"));
+    }
+    #[test]
+    fn themes_leave_chosen_pictures_alone() {
+        let custom = |c: &mut Cfg| c.apply("start_icon = Custom");
+        let mut c = Cfg::default();
+        c.apply("start_pic = sym:Cat;solid;FF8800;none;2B2E37;100\npin = B|b.exe|b.exe|sym:Dog;original;8AB4FF;none;2B2E37;100");
+        custom(&mut c);
+        let (at, theme) = (c.get(K::StartIcon), c.to_theme());
+        assert!(!theme.contains("start_pic") && !theme.contains("sym:"));
+        apply_theme(&mut c, THEMES[3].1);
+        assert_eq!((c.get(K::StartIcon), c.start_pic.is_empty(), c.pins[0].look.is_empty()), (at, false, false));
+        // Someone else's theme that says "Custom" has no picture to go with it.
+        let mut d = Cfg::default();
+        apply_theme(&mut d, &theme);
+        assert_eq!(d.get(K::StartIcon), 0);
     }
     #[test]
     fn tray_icons_move_between_places() {

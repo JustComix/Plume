@@ -19,7 +19,7 @@ Get `Plume-Setup.exe` from the [latest release](https://github.com/JustComix/Plu
 - **Start:** run `Plume.exe`. Run it again, or right-click the bar, to open settings.
 - **Quit:** right-click an empty part of the bar > Quit Plume. The Windows taskbar comes back.
 - **If Plume is force-closed** the Windows taskbar stays hidden. Start Plume again or run `Restore Windows taskbar.cmd`.
-- **Files:** `plume.ini` holds settings, `themes\*.txt` holds saved themes, `pins\` holds shortcut copies. All sit beside the exe.
+- **Files:** `plume.ini` holds settings, `themes\*.txt` holds saved themes, `pins\` holds shortcut copies, `icons\` holds pictures you chose as icons. All sit beside the exe.
 
 ## Sharing
 
@@ -76,6 +76,18 @@ Widgets snap to a grid, the taskbar, the screen and each other while you drag th
 
 Settings > Themes has looks (glass, macOS, Linux, Windows, materials, color schemes) that change only colors and materials on the bar, menus and widgets. Full themes below them also change shape, size and animations. Pick a material yourself under Bar > Color. A widget follows the bar while "Card looks like the taskbar" is on.
 
+## Icons
+
+Right-click a pinned app, the Plume Files button or the Start button and pick Edit icon. Choose one of:
+
+- the other icons that come with the app
+- a built-in symbol
+- a picture from your PC (PNG, JPG, BMP, GIF, WebP, ICO and whatever else Windows can show), or an icon inside a program. Files can also be dropped on the window
+
+Any of them can be made gray, tinted or one solid color, get a rounded or round background, and be resized. "Back to the original" undoes it all. The Start button can also be set under Settings > Icons.
+
+Plume keeps its own small copy of a picture, so the file can be moved or deleted afterwards. Choices stay after restarts, Plume updates and app updates, and themes do not change them. If a stored picture is lost or damaged, the app's own icon comes back. Pictures up to 32 MB and 64 megapixels work. SVG drawings do not, and only the first frame of a moving picture is used.
+
 ## End task
 
 Right-click an app on the bar and pick End task to stop it at once. Unsaved work is lost. It is not offered for File Explorer, which also runs the desktop.
@@ -107,6 +119,7 @@ Icons live on the bar, in the pop-up behind the arrow, or nowhere. Drag them bet
 - Drawing is done on the CPU. The process sleeps while nothing moves.
 - Memory that is no longer needed goes back to Windows after menus close and while a full-screen app covers everything.
 - Settings run as a separate process, so they use no memory once closed.
+- Pictures are opened and checked in the icon editor, a process of its own. A damaged file cannot take the bar down.
 - Window minimize effects use live DWM thumbnails, which the compositor scales on the GPU.
 
 ## Build
@@ -140,11 +153,15 @@ To publish a version: raise `version` in `Cargo.toml`, run `Make setup.cmd`, and
 | `stage.rs` | Draws the genie on the graphics card through DirectComposition |
 | `wins.rs` | Window list, window styling, hiding and restoring the Windows taskbar |
 | `ui.rs` | Settings window |
+| `iconed.rs` | The icon editor window |
+| `looks.rs` | Chosen icons: built-in symbols, coloring, stored pictures |
 | `files.rs` | Plume Files: the window, tabs, input and drawing |
 | `fmodel.rs` | Its lists, sorting, filtering and paths |
 | `fshell.rs` | Its work with Windows: reading folders, file actions, undo, icons, clipboard, dragging |
 | `canvas.rs`, `win.rs`, `com.rs` | Renderer, Win32 plumbing, COM calls |
 
-## Fonts
+## Fonts and symbols
 
-The built-in fonts come from [Google Fonts](https://github.com/google/fonts), unchanged, under the SIL Open Font License 1.1 or the Apache License 2.0. Each font's license is beside it in `assets/fonts`, and Settings > Behavior > Font licenses shows them all.
+The built-in fonts come from [Google Fonts](https://github.com/google/fonts), unchanged, under the SIL Open Font License 1.1 or the Apache License 2.0. Each font's license is beside it in `assets/fonts`, and Settings > Behavior > Licenses shows them all.
+
+The built-in icon symbols come from [Phosphor Icons](https://github.com/phosphor-icons/core) under the MIT License, in `assets/symbols/LICENSE.txt`.

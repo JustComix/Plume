@@ -14,7 +14,7 @@ use crate::tray::{self, Icon, Tray};
 use crate::win::*;
 use crate::run;
 use crate::widgets::{self, Desks, Guide, Tap};
-use crate::{audio, com, online, wins};
+use crate::{audio, com, looks, online, wins};
 use crate::settings::{wf, Widget, CALENDAR, MEDIA, SYSTEM, LAUNCH, TIMER, VISUAL, WEATHER, WKINDS};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -31,7 +31,7 @@ const T_FULL: usize = 8; // the window in use changed size
 const T_SHELL: usize = 7; // waits for the Windows taskbar at sign-in
 const T_DEMO: usize = 6; // brings the settings window back after a minimize demo
 
-struct Group { id: String, name: String, pin: bool, launch: String, exe: String, wins: Vec<H>, icon: Option<Rc<Image>>, accent: u32, attention: bool, launched: Option<Instant> }
+struct Group { id: String, name: String, pin: bool, launch: String, exe: String, look: String, wins: Vec<H>, icon: Option<Rc<Image>>, accent: u32, attention: bool, launched: Option<Instant> }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind { Start, Search, TaskView, App, Line, Tray, TrayMore, Stats, Status, Clock, Desktop, Visual, Weather, Media }
@@ -68,6 +68,8 @@ pub struct App {
     closing: Vec<CloseGhost>, txt: Texts, cpu_last: (u64, u64), ticks: u32, upd_at: u32, upd: Option<String>, asked: String,
     hooks: Vec<HWINEVENTHOOK>, shell_msg: u32, created_msg: u32, appbar: bool, hue: f32, winkey: u32, closed_at: Option<Instant>, menu_gone: Option<Instant>, styled: bool, late: bool, loose: usize,
     desks: Desks, viz_t: f32, media_txt: String,
+    /// The picture on the Start button, unless it is one of the symbols drawn on the spot.
+    start_im: Option<Rc<Image>>,
 }
 
 pub fn run_bar() {
@@ -88,7 +90,7 @@ pub fn run_bar() {
         fly: None, tdrag: None, guide: None, menu_at: (0., 0.), rects: HashMap::new(), demo_win: 0,
         tray: None, menu: None, start: None, apps: Rc::new(vec![]), preview: None, tip: None, closing: vec![], txt: Texts::default(), cpu_last: (0, 0), ticks: 0, upd_at: if cfg!(feature = "test-input") { 3 } else { 20 }, upd: None, asked: String::new(),
         hooks: vec![], shell_msg: 0, created_msg: tray::taskbar_created(), appbar: false, hue: 0., winkey: 0, closed_at: None, menu_gone: None, styled: false, late: false, loose: 0,
-        desks: Desks::new(), viz_t: 0., media_txt: String::new(),
+        desks: Desks::new(), viz_t: 0., media_txt: String::new(), start_im: None,
     };
     a.init();
     run(&mut a);
@@ -118,7 +120,7 @@ impl App {
         let mut moved = false;
         for p in &mut self.cfg.pins { if let Some((l, e)) = crate::pkg::moved(&p.launch, &p.exe) { moved |= l != p.launch || e != p.exe; p.launch = l; p.exe = e } }
         if moved { self.cfg.save() }
-        self.groups = self.cfg.pins.iter().map(|p| Group { id: p.launch.clone(), name: p.name.clone(), pin: true, launch: p.launch.clone(), exe: p.exe.clone(), wins: vec![], icon: None, accent: 0, attention: false, launched: None }).collect();
+        self.groups = self.cfg.pins.iter().map(|p| Group { id: p.launch.clone(), name: p.name.clone(), pin: true, launch: p.launch.clone(), exe: p.exe.clone(), look: p.look.clone(), wins: vec![], icon: None, accent: 0, attention: false, launched: None }).collect();
         unsafe {
             DragAcceptFiles(self.layer.h as _, 1);
             self.shell_msg = RegisterWindowMessageW(wide("SHELLHOOK").as_ptr());
@@ -195,7 +197,7 @@ impl App {
         let name = stem(path);
         let mut exe = if path.to_lowercase().ends_with(".lnk") { com::lnk_target(path).unwrap_or_default() } else { path.to_string() };
         if exe.is_empty() && name == "File Explorer" { exe = "C:\\Windows\\explorer.exe".into() }
-        Pin { name, launch: path.into(), exe }
+        Pin { name, launch: path.into(), exe, look: String::new() }
     }
     fn check_pins(&self, all: bool) {
         let v = self.groups.iter().filter(|g| g.pin && g.id != FILES_ID).map(|g| crate::pkg::Check { id: g.id.clone(), name: g.name.clone(), launch: g.launch.clone(), exe: g.exe.clone(), new: None }).collect();
@@ -221,7 +223,7 @@ impl App {
         if any { self.save_pins(); self.refresh() }
     }
     fn save_pins(&mut self) {
-        self.cfg.pins = self.groups.iter().filter(|g| g.pin && g.id != FILES_ID).map(|g| Pin { name: g.name.clone(), launch: g.launch.clone(), exe: g.exe.clone() }).collect();
+        self.cfg.pins = self.groups.iter().filter(|g| g.pin && g.id != FILES_ID).map(|g| Pin { name: g.name.clone(), launch: g.launch.clone(), exe: g.exe.clone(), look: g.look.clone() }).collect();
         self.cfg.save();
     }
 
@@ -282,7 +284,12 @@ impl App {
         self.layer.x = if self.pos() == 3 { mon.right - w } else { mon.left };
         self.layer.y = if self.pos() == 0 { mon.bottom - h } else { mon.top };
         if (self.layer.cv.w, self.layer.cv.h) != (w, h) { self.layer.cv = Canvas::new(w, h) }
+        // Icons chosen in the editor arrive with the settings.
+        for g in self.groups.iter_mut().filter(|g| g.pin) {
+            if g.id == FILES_ID { g.look = self.cfg.files_pic.clone() } else if let Some(p) = self.cfg.pins.iter().find(|p| p.launch == g.launch) { g.look = p.look.clone() }
+        }
         for g in &mut self.groups { g.icon = None }
+        self.start_im = None;
         self.menu = None; self.preview = None; self.tip = None; self.fly = None;
         self.set_appbar(self.cfg.on(K::Reserve) && self.cfg.get(K::AutoHide) == 0);
         if self.cfg.on(K::HideNative) { wins::hide_native() } else { wins::restore_native() }
@@ -335,7 +342,7 @@ impl App {
     fn meet_files(&mut self) {
         let (on, at) = (self.cfg.on(K::FilesOn), self.groups.iter().position(|g| g.id == FILES_ID));
         match at {
-            None if on => self.groups.push(Group { id: FILES_ID.into(), name: "Plume Files".into(), pin: true, launch: FILES_ID.into(), exe: String::new(), wins: vec![], icon: None, accent: 0, attention: false, launched: None }),
+            None if on => self.groups.push(Group { id: FILES_ID.into(), name: "Plume Files".into(), pin: true, launch: FILES_ID.into(), exe: String::new(), look: self.cfg.files_pic.clone(), wins: vec![], icon: None, accent: 0, attention: false, launched: None }),
             Some(i) if !on => { self.groups.remove(i); }
             _ => return,
         }
@@ -355,7 +362,7 @@ impl App {
                 let store = w.app.starts_with("shell:");
                 let mut name = if store { w.title.clone() } else { stem(&w.app) };
                 if let Some(c) = name.get(0..1).map(|c| c.to_uppercase()) { name.replace_range(0..1, &c) }
-                self.groups.push(Group { id: w.app.clone(), name, pin: false, launch: w.app.clone(), exe: if store { String::new() } else { w.app.clone() }, wins: vec![], icon: None, accent: 0, attention: false, launched: None });
+                self.groups.push(Group { id: w.app.clone(), name, pin: false, launch: w.app.clone(), exe: if store { String::new() } else { w.app.clone() }, look: String::new(), wins: vec![], icon: None, accent: 0, attention: false, launched: None });
                 self.groups.len() - 1
             });
             let g = &mut self.groups[i];
@@ -391,10 +398,16 @@ impl App {
         let (size, mode, tint) = (self.icon_px(), self.cfg.get(K::IconTint), self.cfg.color(K::TintColor));
         for g in &mut self.groups {
             if g.icon.is_some() { continue }
-            let im = if g.id == FILES_ID { crate::fshell::folder_image(size) } else { None };
-            let im = im.or_else(|| com::icon(&g.launch, size)).or_else(|| com::icon(&g.exe, size)).or_else(|| g.wins.first().and_then(|h| wins::window_icon(*h, size)));
-            if let Some(im) = im { let mut im = im.with_sizes(&[rest as i32, (rest * 1.2) as i32]); g.accent = im.accent(); im.recolor(mode, tint); g.icon = Some(Rc::new(im)) }
+            let own = |size: i32| {
+                let im = if g.id == FILES_ID { crate::fshell::folder_image(size) } else { None };
+                im.or_else(|| com::icon(&g.launch, size)).or_else(|| com::icon(&g.exe, size)).or_else(|| g.wins.first().and_then(|h| wins::window_icon(*h, size)))
+            };
+            // A chosen icon brings its own colors. Without its picture the app's own icon stands in.
+            let chosen = looks::icon(&g.look, size, &self.cfg, K::Text, own);
+            let plain = chosen.is_none();
+            if let Some(im) = chosen.or_else(|| own(size)) { let mut im = im.with_sizes(&[rest as i32, (rest * 1.2) as i32]); g.accent = im.accent(); if plain { im.recolor(mode, tint) } g.icon = Some(Rc::new(im)) }
         }
+        if self.start_im.is_none() { self.start_im = looks::start(&self.cfg, size).map(|im| Rc::new(im.with_sizes(&[rest as i32, (rest * 1.2) as i32]))) }
     }
 
     fn el_width(&self, k: Kind, id: &str) -> f32 {
@@ -1127,7 +1140,7 @@ impl App {
             Cmd::Pin(id) => { if let Some(g) = self.group(&id) { g.pin = true; if let Some((l, e)) = crate::pkg::heal(&g.name, &g.launch, &g.exe) { g.launch = l; g.exe = e } } self.save_pins(); self.check_pins(true) }
             Cmd::Unpin(id) if is_files(&id) => { self.cfg.set(K::FilesOn, 0); self.cfg.tie_files(false); self.cfg.save(); self.apply() }
             Cmd::Unpin(id) => { if let Some(g) = self.group(&id) { g.pin = false } self.save_pins(); self.refresh() }
-            Cmd::PinApp(n, l) => self.add_pin(Pin { name: n, launch: l, exe: String::new() }),
+            Cmd::PinApp(n, l) => self.add_pin(Pin { name: n, launch: l, exe: String::new(), look: String::new() }),
             Cmd::CloseAll(id) => { let w = self.group(&id).map(|g| g.wins.clone()).unwrap_or_default(); for h in w { self.close_window(h) } }
             Cmd::EndTask(id) => { let w = self.group(&id).map(|g| g.wins.clone()).unwrap_or_default(); wins::end_task(&w) }
             Cmd::Folder(p) => spawn_launch("explorer.exe".into(), format!("/select,\"{p}\"")),
@@ -1140,6 +1153,7 @@ impl App {
             Cmd::Desktop => send_keys(&[VK_LWIN, VK_D]),
             Cmd::Quit => unsafe { PostQuitMessage(0) },
             Cmd::Power(i) => power(i),
+            Cmd::EditIcon(t) => crate::iconed::open(&t),
             Cmd::Widget(id, a) => self.widget_cmd(id, a),
             Cmd::Keys(k) => send_keys(&[k]),
             Cmd::Start(c) => {
@@ -1154,7 +1168,7 @@ impl App {
 
     fn add_pin(&mut self, p: Pin) {
         if let Some(g) = self.groups.iter_mut().find(|g| g.launch.eq_ignore_ascii_case(&p.launch) || same_app(&p.name, &p.launch, &p.exe, &g.exe)) { g.pin = true }
-        else { self.groups.push(Group { id: p.launch.clone(), name: p.name, pin: true, launch: p.launch, exe: p.exe, wins: vec![], icon: None, accent: 0, attention: false, launched: None }) }
+        else { self.groups.push(Group { id: p.launch.clone(), name: p.name, pin: true, launch: p.launch, exe: p.exe, look: p.look, wins: vec![], icon: None, accent: 0, attention: false, launched: None }) }
         self.save_pins();
         self.build();
     }
@@ -1210,6 +1224,7 @@ impl App {
                 if !g.wins.is_empty() { v.push(sep()) }
                 v.push(item("\u{E710}", if g.wins.is_empty() { "Open" } else { "New window" }, Cmd::NewWindow(id.clone())));
                 if g.exe.contains(":\\") { v.push(item("\u{E838}", "Show in folder", Cmd::Folder(g.exe.clone()))) }
+                if g.pin { v.push(item("\u{E70F}", "Edit icon", Cmd::EditIcon(if g.id == FILES_ID { "files".into() } else { g.launch.clone() }))) }
                 if g.id == FILES_ID { v.push(item("\u{E713}", "Plume Files settings", Cmd::Files(crate::files::Do::Settings))) }
                 v.push(if g.id == FILES_ID { item("\u{E738}", "Remove from bar", Cmd::Unpin(id.clone())) } else if g.pin { item("\u{E77A}", "Unpin from bar", Cmd::Unpin(id.clone())) } else { item("\u{E718}", "Pin to bar", Cmd::Pin(id.clone())) });
                 if !g.wins.is_empty() { v.push(item("\u{E8BB}", if g.wins.len() > 1 { "Close all windows" } else { "Close window" }, Cmd::CloseAll(id.clone()))) }
@@ -1222,6 +1237,7 @@ impl App {
             if let Some((z, n, w)) = i.map(|i| &self.els[i]).and_then(|e| Some((e.zone, e.slot, self.cfg.zones.get(e.zone)?.get(e.slot)?.clone()))) {
                 at = i.map_or(m, |i| self.els[i].c);
                 let name = WIDGETS.iter().find(|k| k.0 == w).map_or(w.as_str(), |k| k.1);
+                if w == "start" { v.push(item("\u{E70F}", "Edit icon", Cmd::EditIcon("start".into()))) }
                 v.push(item("\u{E710}", "Add a divider after this", Cmd::Divider(z, n)));
                 v.push(item("\u{E738}", format!("Remove from bar: {name}"), Cmd::Unbar(z, n, w)));
             }
@@ -1730,22 +1746,12 @@ impl App {
                     let q = pt(c + x.side * sz, ic);
                     let (gw, gh) = (sz * 0.56 * p * x.sx.abs(), sz * 0.56 * p * x.sy);
                     let col = with_alpha(text, xa);
-                    let which = self.cfg.get(K::StartIcon);
-                    if e.kind == Kind::Start && which < 2 {
-                        // Four panes, turned with the click effect.
-                        let n = if which == 0 { 2 } else { 3 };
-                        let (gap, cell) = (gw * 0.10, 1. / n as f32);
-                        for a in 0..n * n {
-                            let (dx, dy) = ((((a % n) as f32 + 0.5) * cell - 0.5) * gw, (((a / n) as f32 + 0.5) * cell - 0.5) * gh);
-                            let (sn, cs) = x.rot.sin_cos();
-                            let (px, py) = (q.0 + dx * cs - dy * sn, q.1 + dx * sn + dy * cs);
-                            let (cw, ch) = ((gw * cell - gap).max(1.), (gh * cell - gap).max(1.));
-                            cv.rrect(R::new(px - cw / 2., py - ch / 2., cw, ch), if n == 2 { 1.5 * s } else { cw * 0.35 }, col);
-                        }
-                    } else {
-                        let gl = match (e.kind, which) { (Kind::Search, _) => "\u{E721}", (Kind::TaskView, _) => "\u{E7C4}", (_, 2) => "\u{EA3A}", (_, 3) => "\u{E735}", (_, 4) => "\u{EB52}", _ => "\u{E7C1}" };
+                    if e.kind != Kind::Start {
+                        let gl = if e.kind == Kind::Search { "\u{E721}" } else { "\u{E7C4}" };
                         cv.text(R::new(q.0 - sz, q.1 - sz, sz * 2., sz * 2.), gl, glyph((sz * 0.52 * p * x.sy.min(x.sx.abs().max(0.2))).round()), col, 1, 1);
-                    }
+                    } else if let Some(im) = &self.start_im {
+                        cv.image(im, Blit { rot: x.rot, alpha: xa, ..Blit::at(q.0, q.1, sz * p * x.sx, sz * p * x.sy) });
+                    } else { looks::classic(&mut cv, self.cfg.get(K::StartIcon), q, gw, gh, x.rot, s, col) }
                 }
                 Kind::Visual => {
                     let r = rc(c - e.w * shrink / 2., c + e.w * shrink / 2., m0 + thick * 0.18, m0 + thick * 0.82);

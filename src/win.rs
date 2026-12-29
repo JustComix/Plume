@@ -25,6 +25,7 @@ pub type H = isize;
 const TEST: bool = cfg!(feature = "test-input");
 pub const BAR: &str = if TEST { "PlumeTestBar" } else { "PlumeBar" };
 pub const SETTINGS: &str = if TEST { "PlumeTestSettings" } else { "PlumeSettings" };
+pub const ICON: &str = if TEST { "PlumeTestIcon" } else { "PlumeIcon" };
 pub const FILES: &str = if TEST { "PlumeTestFiles" } else { "PlumeFiles" };
 pub const TRAY: &str = if TEST { "PlumeTestTray" } else { "Shell_TrayWnd" };
 
