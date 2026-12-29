@@ -395,7 +395,7 @@ pub fn draw(cv: &mut Canvas, r: R, w: &Widget, d: &Data, tm: &Timer, cal: i32, h
         }
     }
 }
-fn media_buttons(r: R, k: f32) -> [R; 3] { [0., 1., 2.].map(|i| R::new(r.x + (88. + i * 34.) * k, r.y + 57. * k, 30. * k, 28. * k)) }
+pub fn media_buttons(r: R, k: f32) -> [R; 3] { [0., 1., 2.].map(|i| R::new(r.x + (88. + i * 34.) * k, r.y + 57. * k, 30. * k, 28. * k)) }
 /// Black or white, whichever reads better on `c`.
 fn ink(c: u32) -> u32 { let l = (c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255); if l > 1350 { 0xFF15161B } else { 0xFFFFFFFF } }
 

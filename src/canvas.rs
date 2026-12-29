@@ -14,7 +14,7 @@ impl Blit {
     pub fn at(cx: f32, cy: f32, w: f32, h: f32) -> Blit { Blit { cx, cy, w, h, rot: 0., alpha: 1., burn: 0., src: [0., 0., 1., 1.] } }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 impl R {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> R { R { x, y, w, h } }

@@ -217,6 +217,25 @@ pub fn send_keys(keys: &[u16]) {
     }
 }
 
+/// Memory in use right now, in bytes: everything resident, and the part that belongs to Plume alone.
+pub fn memory() -> (usize, usize) {
+    unsafe {
+        let mut m: windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        let n = std::mem::size_of_val(&m) as u32;
+        windows_sys::Win32::System::ProcessStatus::K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, n);
+        (m.WorkingSetSize, m.PrivateUsage)
+    }
+}
+/// Gives back memory that is not needed right now. Windows loads a page again when something asks for it.
+pub fn trim() {
+    crate::canvas::drop_text_cache();
+    unsafe {
+        let heap = windows_sys::Win32::System::Memory::GetProcessHeap();
+        windows_sys::Win32::System::Memory::HeapCompact(heap, 0);
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 pub fn launch(file: &str, args: &str) -> bool {
     unsafe {
         let (f, a, op) = (wide(file), wide(args), wide("open"));

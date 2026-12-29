@@ -190,6 +190,8 @@ static MON: AtomicBool = AtomicBool::new(false);
 static MGEN: AtomicU32 = AtomicU32::new(0);
 pub fn media() -> Option<Media> { MEDIA.lock().unwrap().clone() }
 
+static QUIET: AtomicBool = AtomicBool::new(false);
+pub fn quiet(on: bool) { QUIET.store(on, Relaxed) }
 pub fn want_media(on: bool, bar: H) {
     if MON.swap(on, Relaxed) == on { return }
     let g = MGEN.fetch_add(1, Relaxed) + 1;
@@ -207,6 +209,8 @@ pub fn want_media(on: bool, bar: H) {
             if *m != now { *m = now; unsafe { PostMessageW(bar as _, M_WIDGET, 0, 0); } }
             drop(m);
             std::thread::sleep(Duration::from_millis(900));
+            // Nobody sees the title while a game covers the bar, so look less often.
+            for _ in 0..5 { if QUIET.load(Relaxed) && MGEN.load(Relaxed) == g { std::thread::sleep(Duration::from_millis(900)) } }
         }
     });
 }

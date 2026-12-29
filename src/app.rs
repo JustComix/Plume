@@ -5,8 +5,10 @@ use crate::glass::Glass;
 use crate::skin::Skin;
 use crate::anim::*;
 use crate::canvas::*;
+use crate::canvas::{bold, font};
 use crate::ghost::{self, CloseGhost, Job};
 use crate::menus::*;
+use crate::start::{self, Apps, Start};
 use crate::settings::{MAX_SAME, WIDGETS, dir, Cfg, Pin, TrayItem, K, T_BAR, T_MENU};
 use crate::tray::{self, Icon, Tray};
 use crate::win::*;
@@ -24,6 +26,7 @@ const T_REFRESH: usize = 2; // coalesces bursts of window events
 const T_HOVER: usize = 3; // tooltip / preview delay
 const T_HIDE: usize = 4; // auto-hide delay
 const T_LEAVE: usize = 5; // grace period between bar and preview
+const T_TRIM: usize = 9; // hands memory back once things are quiet
 const T_FULL: usize = 8; // the window in use changed size
 const T_SHELL: usize = 7; // waits for the Windows taskbar at sign-in
 const T_DEMO: usize = 6; // brings the settings window back after a minimize demo
@@ -60,14 +63,14 @@ pub struct App {
     fly: Option<Fly>, tdrag: Option<TDrag>, guide: Option<Guide>, menu_at: (f32, f32), rects: HashMap<H, (RECT, RECT)>, demo_win: H,
     tray: Option<Tray>, menu: Option<Menu>, start: Option<Start>, apps: Apps, preview: Option<Preview>, tip: Option<Layer>,
     closing: Vec<CloseGhost>, txt: Texts, cpu_last: (u64, u64), ticks: u32, upd_at: u32, upd: Option<String>, asked: String,
-    hooks: Vec<HWINEVENTHOOK>, shell_msg: u32, created_msg: u32, appbar: bool, hue: f32, winkey: u32, closed_at: Option<Instant>, styled: bool, late: bool, loose: usize,
+    hooks: Vec<HWINEVENTHOOK>, shell_msg: u32, created_msg: u32, appbar: bool, hue: f32, winkey: u32, closed_at: Option<Instant>, menu_gone: Option<Instant>, styled: bool, late: bool, loose: usize,
     desks: Desks, viz_t: f32, media_txt: String,
 }
 
 pub fn run_bar() {
     com::init();
     // Left behind when an update replaced a running copy.
-    let _ = std::fs::remove_file(dir().join("Plume.old.exe"));
+    for f in ["Plume.old.exe", "Plume.failed.exe"] { let _ = std::fs::remove_file(dir().join(f)); }
     register(BAR, Some(wndproc));
     register("PlumePopup", Some(wndproc));
     register("PlumeGlass", Some(wndproc));
@@ -81,7 +84,7 @@ pub fn run_bar() {
         mouse: None, hot: None, mag: 0., hide: 0., want_hide: false, bar_demo: 0., time: 0., fg: 0, drag: None, parts: vec![], dirty: true, moving: false, full: false, game: false, size_hook: None,
         fly: None, tdrag: None, guide: None, menu_at: (0., 0.), rects: HashMap::new(), demo_win: 0,
         tray: None, menu: None, start: None, apps: Rc::new(vec![]), preview: None, tip: None, closing: vec![], txt: Texts::default(), cpu_last: (0, 0), ticks: 0, upd_at: if cfg!(feature = "test-input") { 3 } else { 20 }, upd: None, asked: String::new(),
-        hooks: vec![], shell_msg: 0, created_msg: tray::taskbar_created(), appbar: false, hue: 0., winkey: 0, closed_at: None, styled: false, late: false, loose: 0,
+        hooks: vec![], shell_msg: 0, created_msg: tray::taskbar_created(), appbar: false, hue: 0., winkey: 0, closed_at: None, menu_gone: None, styled: false, late: false, loose: 0,
         desks: Desks::new(), viz_t: 0., media_txt: String::new(),
     };
     a.init();
@@ -134,8 +137,18 @@ impl App {
         }
         crate::setup::upgrade_start();
         self.check_pins(true);
-        // Startup buffers are gone by now. Hand their pages back once.
-        unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+        // Startup buffers are gone by now. Hand their pages back.
+        trim();
+        self.trim_soon(5000);
+    }
+
+    fn trim_soon(&self, ms: u32) { unsafe { SetTimer(self.layer.h as _, T_TRIM, ms, None); } }
+    /// Popups, starting up and long use leave memory behind that nothing needs any more.
+    fn tidy(&mut self) {
+        // A rainbow border or music never ends, so those must not hold this up.
+        if self.moving && !self.full || !self.closing.is_empty() || !self.popups().is_empty() || self.mouse.is_some() || self.preview.is_some() { return self.trim_soon(3000) }
+        unsafe { KillTimer(self.layer.h as _, T_TRIM); }
+        trim();
     }
 
     /// Explorer has to make its taskbar first: it checks for an existing one when it starts, and Plume's tray looks like one.
@@ -407,15 +420,18 @@ impl App {
     /// Starts and stops the background work that the widgets on screen need.
     fn sample(&mut self) {
         let h = self.layer.h;
-        online::want_media(self.on_bar("media") || self.desks.has(&self.cfg, MEDIA), h);
-        if self.on_bar("weather") || self.desks.has(&self.cfg, WEATHER) { online::want_weather(self.cfg.loc, h) }
+        let open = self.start.is_some();
+        online::want_media(self.on_bar("media") || self.desks.has(&self.cfg, MEDIA) || (open && self.in_start(MEDIA)), h);
+        // Fetched ahead, so the Start menu never opens with an empty forecast.
+        if self.on_bar("weather") || self.desks.has(&self.cfg, WEATHER) || self.in_start(WEATHER) { online::want_weather(self.cfg.loc, h) }
         let on = self.cfg.on(K::WidgetsOn);
         let paths: Vec<&str> = self.cfg.widgets.iter().filter(|w| on && w.kind == LAUNCH).flat_map(|w| w.runs.iter().map(|r| r.path.as_str())).collect();
         run::want(&paths, h);
-        let sys = self.desks.has(&self.cfg, SYSTEM);
+        let sys = self.desks.has(&self.cfg, SYSTEM) || (open && self.in_start(SYSTEM));
         self.desks.data.sample(&self.cfg, sys);
         self.media_txt = self.desks.data.media.as_ref().map(|m| if m.artist.is_empty() { m.title.clone() } else { format!("{} \u{B7} {}", m.title, m.artist) }).unwrap_or_default();
     }
+    fn in_start(&self, kind: usize) -> bool { self.cfg.get(K::StartMenu) == 0 && self.cfg.on(K::StartWids) && self.cfg.start_widgets.iter().any(|w| w.0 == kind) }
     fn stack_widgets(&mut self) {
         let w: Vec<H> = self.cache.keys().copied().collect();
         self.desks.stack(&self.cfg, self.fg, &w);
@@ -863,7 +879,19 @@ impl App {
     fn group(&mut self, el: &str) -> Option<&mut Group> { let id = plain(el).strip_prefix("app:")?; self.groups.iter_mut().find(|g| g.id == id) }
 
     // ---- status ----
+    /// Nothing of Plume is on screen: a game covers the bar and every widget.
+    fn quiet(&self) -> bool { self.full && self.desks.all.iter().all(|d| d.covered) }
+    /// What is left of the every-second work while nothing can be seen.
+    fn quiet_tick(&mut self) {
+        self.ticks += 3;
+        unsafe { SetTimer(self.layer.h as _, T_TICK, 3000, None); }
+        self.check_updates();
+        self.check_fullscreen();
+        self.desks.ring(&self.cfg);
+        if self.quiet() && self.ticks / 3 % 10 == 0 && memory().0 > 9 << 20 { trim() }
+    }
     fn tick(&mut self) {
+        if self.quiet() { return self.quiet_tick() }
         use windows_sys::Win32::System::{Power::*, SystemInformation::*};
         self.ticks += 1;
         let old = (self.txt.clock.clone(), self.txt.date.clone(), self.txt.cpu.clone(), self.txt.ram.clone(), self.txt.vol, self.txt.net, self.txt.bat);
@@ -871,7 +899,7 @@ impl App {
             let mut t: SYSTEMTIME = std::mem::zeroed();
             GetLocalTime(&mut t);
             // Wake just after the next second starts, so clocks stay on time.
-            SetTimer(self.layer.h as _, T_TICK, 1010 - t.wMilliseconds.min(999) as u32, None);
+            SetTimer(self.layer.h as _, T_TICK, 1010 - t.wMilliseconds.min(999) as u32 + if self.quiet() { 2000 } else { 0 }, None);
             let h = if self.cfg.on(K::Clock24) { t.wHour } else { (t.wHour + 11) % 12 + 1 };
             let mut c = if self.cfg.on(K::Clock24) { format!("{h:02}:{:02}", t.wMinute) } else { format!("{h}:{:02}", t.wMinute) };
             if self.cfg.on(K::ClockSec) { c += &format!(":{:02}", t.wSecond) }
@@ -915,6 +943,7 @@ impl App {
         self.check_updates();
         self.check_fullscreen();
         self.update_hide();
+        if self.ticks % 120 == 0 && memory().0 > 45 << 20 { self.trim_soon(500) }
         self.note_rect(self.fg);
         let was = (self.media_txt.clone(), self.weather_text());
         self.sample();
@@ -942,7 +971,7 @@ impl App {
         self.follow_fullscreen();
         if !self.full && self.popups().is_empty() && wins::buried(self.layer.h) { self.to_front() }
     }
-    fn popups(&self) -> Vec<H> { [self.menu.as_ref().map(|m| m.layer.h), self.start.as_ref().map(|s| s.layer.h), self.fly.as_ref().map(|f| f.layer.h)].into_iter().flatten().collect() }
+    fn popups(&self) -> Vec<H> { [self.start.as_ref().map(|s| s.layer.h), self.menu.as_ref().map(|m| m.layer.h), self.fly.as_ref().map(|f| f.layer.h)].into_iter().flatten().collect() }
     fn to_front(&mut self) {
         wins::raise(self.layer.h);
         if let Some(g) = &mut self.glass { g.stale() }
@@ -954,15 +983,20 @@ impl App {
         let f = self.game && self.popups().is_empty();
         if f == self.full { return }
         self.full = f;
+        online::quiet(f);
         self.dirty = true;
         if f {
             self.preview = None; self.tip = None; self.drag = None; self.mouse = None; self.hot = None;
             // The glass is a window of its own. Left alone it would stay behind as a blurred strip over the game.
             if let Some(g) = &mut self.glass { g.hide() }
             unsafe { ShowWindow(self.layer.h as _, SW_HIDE); }
+            self.trim_soon(1500);
         } else {
+            self.trim_soon(20_000);
             unsafe { ShowWindow(self.layer.h as _, SW_SHOWNOACTIVATE); }
             self.to_front();
+            // The clock and the rest stood still in the meantime.
+            self.tick();
         }
     }
     /// Hears when the window in use changes size, so an app that goes full screen on its own is noticed right away.
@@ -1082,6 +1116,13 @@ impl App {
             Cmd::Quit => unsafe { PostQuitMessage(0) },
             Cmd::Power(i) => power(i),
             Cmd::Widget(id, a) => self.widget_cmd(id, a),
+            Cmd::Keys(k) => send_keys(&[k]),
+            Cmd::Start(c) => {
+                start::edit(&mut self.cfg, c);
+                self.cfg.save();
+                self.sample();
+                if let Some(s) = &mut self.start { s.refresh(&self.cfg) }
+            }
         }
         self.dirty = true;
     }
@@ -1094,7 +1135,7 @@ impl App {
     }
 
     fn toggle_start(&mut self) {
-        if self.start.take().is_some() { self.dirty = true; return }
+        if self.start.is_some() { self.menu = None; return self.close_start() }
         if self.closed_at.is_some_and(|t| t.elapsed().as_millis() < 200) { return }
         if self.cfg.get(K::StartMenu) == 1 { return send_keys(&[VK_LWIN]) }
         self.preview = None; self.tip = None; self.menu = None;
@@ -1102,8 +1143,32 @@ impl App {
         let m = self.near("start").map_or(self.length() / 2., |i| self.els[i].c);
         let (by_btn, mon) = (self.place(m, 12.), self.mon);
         let place = move |w: f32, h: f32| if center { (((mon.left + mon.right) as f32 - w) / 2., ((mon.top + mon.bottom) as f32 - h) / 2.) } else { by_btn(w, h) };
-        self.start = Some(Start::new(&self.cfg, self.apps.clone(), self.s, self.dir(), self.layer.h, place));
+        let st = Start::new(&self.cfg, &self.desks.data, self.apps.clone(), self.s, self.dir(), self.layer.h, place);
+        let h = st.layer.h;
+        self.start = Some(st);
+        self.sample();
+        self.follow_fullscreen();
+        wins::take_focus(h);
         self.dirty = true;
+    }
+
+    /// A right-click menu on top of the Start menu goes away on its own, and the Start menu keeps the keyboard.
+    fn close_menu(&mut self) {
+        if let (Some(_), Some(s)) = (&self.menu, &self.start) { wins::take_focus(s.layer.h); }
+        self.menu = None;
+        self.dirty = true;
+    }
+    fn close_start(&mut self) {
+        self.start = None;
+        self.sample();
+        self.dirty = true;
+        self.trim_soon(4000);
+    }
+    /// Runs what was chosen in the Start menu. Changing it, or the music, leaves it open.
+    fn from_start(&mut self, c: Cmd) {
+        if !matches!(c, Cmd::Keys(_) | Cmd::Start(_) | Cmd::PinApp(..)) { self.close_start() }
+        self.exec(c);
+        self.update_hide();
     }
 
     fn open_menu(&mut self, i: Option<usize>, m: f32) {
@@ -1350,6 +1415,7 @@ impl App {
                 DragFinish(e.wp as _);
             },
             WM_TIMER => match e.wp {
+                T_TRIM => self.tidy(),
                 T_TICK => self.tick(),
                 T_FULL => { unsafe { KillTimer(self.layer.h as _, T_FULL); } self.check_fullscreen(); self.update_hide() }
                 T_SHELL => { self.late = true; self.meet_shell() }
@@ -1380,7 +1446,7 @@ impl App {
             }
             M_WIDGET if e.wp == 1 => { self.desks.draw(&self.cfg, true); self.dirty = true }
             M_WIDGET => { self.sample(); self.desks.draw(&self.cfg, false); self.sizes() }
-            M_RELOAD => { self.cfg = Cfg::load(); crate::fonts::choose(self.cfg.get(K::Font), self.cfg.get(K::MenuFont)); self.apply(); self.tick(); self.build() }
+            M_RELOAD => { self.cfg = Cfg::load(); crate::fonts::choose(self.cfg.get(K::Font), self.cfg.get(K::MenuFont)); self.apply(); self.tick(); self.build(); if let Some(s) = &mut self.start { s.refresh(&self.cfg) } self.trim_soon(4000) }
             M_DEMO if [K::MinFx, K::MinMs, K::OpenMs].iter().any(|k| *k as usize == e.wp) => {
                 let h = e.lp;
                 if self.demo_win != 0 || wins::class(h) != SETTINGS || unsafe { IsIconic(h as _) } != 0 || ghost::active(h).is_some() { return }
@@ -1411,8 +1477,10 @@ impl App {
         match ev {
             EVENT_SYSTEM_FOREGROUND => {
                 let own = [Some(self.layer.h), self.menu.as_ref().map(|m| m.layer.h), self.start.as_ref().map(|s| s.layer.h), self.fly.as_ref().map(|f| f.layer.h)].contains(&Some(h));
+                // Old news about a menu that has closed since.
+                if !own && unsafe { IsWindow(h as _) } == 0 { return self.check_fullscreen() }
                 if !own {
-                    if self.menu.take().is_some() | self.start.take().is_some() { self.closed_at = Some(Instant::now()) }
+                    if self.menu.take().is_some() | self.start.take().is_some() { self.closed_at = Some(Instant::now()); self.sample(); self.trim_soon(4000) }
                     let old = std::mem::replace(&mut self.fg, h);
                     self.watch_fg();
                     self.note_rect(old);
@@ -1732,34 +1800,54 @@ impl Handler for App {
                 WM_MOUSELEAVE => { m.hover = -1; self.dirty = true }
                 WM_LBUTTONUP => { m.hover = m.at(y); run = m.items.get(m.hover as usize).map(|i| i.cmd.clone()).filter(|c| !matches!(c, Cmd::None)) }
                 WM_KEYDOWN => match e.wp as u16 {
-                    VK_ESCAPE => { self.menu = None; self.dirty = true }
+                    VK_ESCAPE => return self.close_menu(),
                     VK_DOWN => { m.arrow(1); self.dirty = true }
                     VK_UP => { m.arrow(-1); self.dirty = true }
                     VK_RETURN => run = m.items.get(m.hover as usize).map(|i| i.cmd.clone()),
                     _ => {}
                 },
-                WM_ACTIVATE if e.wp & 0xffff == 0 => { self.menu = None; self.update_hide(); self.dirty = true }
+                WM_ACTIVATE if e.wp & 0xffff == 0 => {
+                    self.menu = None;
+                    // A click beside the menu goes back to the Start menu under it. A click elsewhere ends both.
+                    if self.start.as_ref().is_some_and(|s| s.layer.h != e.lp) { self.close_start(); self.closed_at = Some(Instant::now()) }
+                    self.menu_gone = Some(Instant::now());
+                    self.trim_soon(4000);
+                    self.update_hide();
+                    self.dirty = true;
+                }
                 _ => {}
             }
-            if let Some(c) = run { self.menu = None; self.exec(c); self.update_hide() }
+            if let Some(c) = run {
+                if self.start.is_some() { self.close_menu(); return self.from_start(c) }
+                self.menu = None;
+                self.exec(c);
+                self.update_hide();
+            }
         } else if self.start.as_ref().is_some_and(|s| s.layer.h == e.h) {
             let (cfg, st) = (&self.cfg, self.start.as_mut().unwrap());
             let mut run = None;
             self.dirty = true;
             match e.msg {
-                WM_MOUSEMOVE => { let h = st.hit(cfg, x, y); if h != st.hover { st.hover = h } else { self.dirty = false } }
-                WM_MOUSELEAVE => st.hover = Hit::None,
-                WM_LBUTTONUP => { let h = st.hit(cfg, x, y); run = st.click(h) }
-                WM_RBUTTONUP => { let h = st.hit(cfg, x, y); if let Some((n, l)) = st.app_at(h) { run = Some(Cmd::PinApp(n, l)) } }
+                WM_MOUSEMOVE => self.dirty = st.motion(cfg, x, y),
+                WM_MOUSELEAVE => st.leave(),
+                // The click that closes a right-click menu should not also open the app under it.
+                WM_LBUTTONDOWN if self.menu_gone.is_some_and(|t| t.elapsed().as_millis() < 150) => {}
+                WM_LBUTTONDOWN => { st.press(cfg, x, y); unsafe { SetCapture(e.h as _); } }
+                WM_LBUTTONUP => { unsafe { ReleaseCapture(); } run = st.release(cfg, &self.desks.data, x, y) }
+                WM_RBUTTONUP => {
+                    let v = st.menu(cfg, st.hit(cfg, x, y), |p| self.groups.iter().any(|g| g.pin && (g.launch.eq_ignore_ascii_case(&p.launch) || same_app(&p.name, &p.launch, &p.exe, &g.exe))));
+                    let at = (st.layer.x as f32 + x, st.layer.y as f32 + y);
+                    if !v.is_empty() { self.widget_popup(v, at) }
+                    return;
+                }
                 WM_MOUSEWHEEL => st.wheel(cfg, e.wheel()),
                 WM_CHAR => st.chr(e.wp as u32),
-                WM_KEYDOWN if e.wp as u16 == VK_ESCAPE => self.start = None,
-                WM_KEYDOWN => run = st.key(cfg, e.wp as u16),
-                WM_ACTIVATE if e.wp & 0xffff == 0 => { self.start = None; self.closed_at = Some(Instant::now()); self.update_hide() }
+                WM_KEYDOWN if e.wp as u16 == VK_ESCAPE => { self.close_start(); self.update_hide() }
+                WM_KEYDOWN => run = st.key(cfg, &self.desks.data, e.wp as u16),
+                WM_ACTIVATE if e.wp & 0xffff == 0 => if self.menu.as_ref().is_none_or(|m| m.layer.h != e.lp) { self.close_start(); self.closed_at = Some(Instant::now()); self.update_hide() }
                 _ => self.dirty = false,
             }
-            if let Some(c) = run { self.start = None; self.exec(c); self.update_hide() }
-            if self.start.is_none() { drop_text_cache() }
+            if let Some(c) = run { self.from_start(c) }
         } else if self.preview.as_ref().is_some_and(|p| p.h == e.h) {
             let p = self.preview.as_mut().unwrap();
             match e.msg {
@@ -1796,7 +1884,7 @@ impl Handler for App {
             }
         }
         if let Some(m) = &mut self.menu { if m.rev.step(dt) || redraw { m.draw(&self.cfg) } }
-        if let Some(s) = &mut self.start { let mv = s.step(dt); if mv || redraw { s.draw(&self.cfg) } self.dirty |= mv }
+        if let Some(s) = &mut self.start { let mv = s.step(dt); if mv || redraw { s.draw(&self.cfg, &self.desks.data) } self.dirty |= mv }
         if let Some(f) = &mut self.fly { if f.rev.step(dt) || redraw { f.draw(&self.cfg) } }
         self.closing.retain_mut(|g| g.step(dt));
     }
@@ -1855,7 +1943,7 @@ fn winkey_thread(bar: H) -> u32 {
         if n == 0 {
             let k = &*(l as *const KBDLLHOOKSTRUCT);
             let win = k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32;
-            if k.flags & LLKHF_INJECTED == 0 {
+            if k.flags & LLKHF_INJECTED == 0 || cfg!(feature = "test-input") {
                 if w as u32 == WM_KEYDOWN || w as u32 == WM_SYSKEYDOWN { if !win { ALONE.store(false, Relaxed) } else if GetAsyncKeyState(k.vkCode as i32) >= 0 { ALONE.store(true, Relaxed) } }
                 else if win && ALONE.swap(false, Relaxed) {
                     // An unassigned key press stops Windows from opening its own Start menu.
@@ -1869,11 +1957,19 @@ fn winkey_thread(bar: H) -> u32 {
     BAR.store(bar, Relaxed);
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || unsafe {
-        let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), hinst(), 0);
+        // A game that uses the whole processor must not delay this thread: Windows drops a hook that answers late.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let mut h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), hinst(), 0);
         let mut m: MSG = std::mem::zeroed();
         PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
         let _ = tx.send(GetCurrentThreadId());
-        while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {}
+        // It does so without a word, so set it again once in a while.
+        SetTimer(std::ptr::null_mut(), 0, 60_000, None);
+        while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
+            if m.message != WM_TIMER { continue }
+            let n = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), hinst(), 0);
+            if !n.is_null() { UnhookWindowsHookEx(h); h = n }
+        }
         UnhookWindowsHookEx(h);
     });
     rx.recv().unwrap_or(0)

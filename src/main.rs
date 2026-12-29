@@ -14,6 +14,7 @@ mod run;
 mod settings;
 mod setup;
 mod skin;
+mod start;
 mod stage;
 mod tray;
 mod ui;

@@ -9,7 +9,7 @@ const TEST: bool = cfg!(feature = "test-input");
 const NAME: &str = if TEST { "PlumeTest" } else { "Plume" };
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Everything Plume ever writes beside itself.
-const FILES: &[&str] = &["Plume.old.exe", "plume.ini", "plume.ini.tmp", "native.state", "plume.log", "Plume.new", "update.state"];
+const FILES: &[&str] = &["Plume.old.exe", "Plume.failed.exe", "plume.ini", "plume.ini.tmp", "native.state", "plume.log", "Plume.new", "update.state"];
 
 fn uninst() -> String { format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{NAME}") }
 fn env(k: &str) -> PathBuf { PathBuf::from(std::env::var(k).unwrap_or_default()) }
@@ -107,7 +107,15 @@ pub fn swap(data: &[u8], version: &str) -> Result<(), String> {
     let (new, old) = (dir.join("Plume.new"), dir.join("Plume.old.exe"));
     let start = || std::process::Command::new(&exe).current_dir(&dir).spawn();
     let up = || unsafe { !FindWindowW(wide(BAR).as_ptr(), std::ptr::null()).is_null() };
-    let back = || { let _ = std::fs::remove_file(&exe); let _ = std::fs::rename(&old, &exe); };
+    // A running program cannot be deleted, but it can be renamed out of the way. The bar clears it at its next start.
+    let back = || -> bool {
+        if std::fs::remove_file(&exe).is_err() && exe.exists() {
+            let bad = dir.join("Plume.failed.exe");
+            let _ = std::fs::remove_file(&bad);
+            let _ = std::fs::rename(&exe, &bad);
+        }
+        !exe.exists() && std::fs::rename(&old, &exe).is_ok()
+    };
     let _ = std::fs::remove_file(&old);
     std::fs::write(&new, data).map_err(|e| format!("The new version could not be saved. {e}"))?;
     if let Err(e) = std::fs::rename(&exe, &old) { let _ = std::fs::remove_file(&new); return Err(format!("The old version could not be set aside. {e}")) }
@@ -133,7 +141,9 @@ pub fn swap(data: &[u8], version: &str) -> Result<(), String> {
         let _ = c.wait();
     }
     wins::restore_native();
-    back();
+    // A settings window of the new version would keep running without its bar.
+    unsafe { let h = FindWindowW(wide(SETTINGS).as_ptr(), std::ptr::null()); if !h.is_null() { PostMessageW(h, WM_CLOSE, 0, 0); } }
+    if !back() { return Err("The new version did not start, and the old one could not be put back. Run Plume-Setup.exe again to repair it. Your settings are safe.".into()) }
     let _ = start();
     Err("The new version did not start, so the old one is back.".into())
 }

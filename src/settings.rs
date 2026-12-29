@@ -114,11 +114,16 @@ settings! {
 
     StartMenu, "start_menu", "Start button opens", Menus, "Start menu", Choice(&["Plume menu", "Windows Start"]), 0;
     WinKey, "win_key", "Windows key opens the Plume menu", Menus, "Start menu", Toggle, 0;
-    StartView, "start_view", "App layout", Menus, "Start menu", Choice(&["Grid", "List"]), 0;
-    StartPlace, "start_place", "Opens at", Menus, "Start menu", Choice(&["Start button", "Screen center"]), 0;
-    StartW, "start_width", "Width", Menus, "Start menu", Slider(360, 1000, "px"), 600;
-    StartH, "start_height", "Height", Menus, "Start menu", Slider(360, 1000, "px"), 680;
-    StartCols, "start_columns", "Grid columns", Menus, "Start menu", Slider(3, 10, ""), 6;
+    StartPins, "start_show_pins", "Show pinned apps", Menus, "Start menu layout", Toggle, 1;
+    StartWids, "start_show_widgets", "Show widgets", Menus, "Start menu layout", Toggle, 1;
+    StartWidAt, "start_widgets_at", "Widgets go", Menus, "Start menu layout", Choice(&["Above pinned apps", "Below pinned apps"]), 0;
+    StartSearch, "start_search", "Search box", Menus, "Start menu layout", Choice(&["Top", "Bottom", "Only while typing"]), 0;
+    StartList, "start_list", "All apps", Menus, "Start menu layout", Choice(&["Left side", "Right side", "Below", "Behind a button"]), 0;
+    StartView, "start_view", "All apps look", Menus, "Start menu layout", Choice(&["Grid", "List"]), 0;
+    StartPlace, "start_place", "Opens at", Menus, "Start menu layout", Choice(&["Start button", "Screen center"]), 0;
+    StartW, "start_width", "Width", Menus, "Start menu layout", Slider(360, 1000, "px"), 600;
+    StartH, "start_height", "Height", Menus, "Start menu layout", Slider(360, 1000, "px"), 680;
+    StartCols, "start_columns", "Grid columns", Menus, "Start menu layout", Slider(3, 10, ""), 6;
     MenuFont, "menu_font", "Font", Menus, "Menu style", Choice(crate::fonts::NAMES), 0;
     MenuBg, "menu_bg", "Background", Menus, "Menu style", Color, 0xF61A1B22u32;
     MenuText, "menu_text", "Text", Menus, "Menu style", Color, 0xFFF1F2F6u32;
@@ -170,6 +175,17 @@ pub const WKINDS: &[WKind] = &[
     WKind { id: "launch", name: "Script launcher", styles: &["Card", "Buttons only"] },
 ];
 pub const VISUAL: usize = 0; pub const CLOCK: usize = 1; pub const WEATHER: usize = 2; pub const CALENDAR: usize = 3; pub const SYSTEM: usize = 4; pub const MEDIA: usize = 5; pub const TIMER: usize = 6; pub const LAUNCH: usize = 7;
+/// Widgets that fit inside the Start menu, one of each.
+pub const START_KINDS: [usize; 5] = [CLOCK, WEATHER, CALENDAR, SYSTEM, MEDIA];
+/// Most apps pinned inside the Start menu.
+pub const MAX_START_PINS: usize = 80;
+/// Ready-made Start menus: name, what it is, and the options it sets.
+pub const START_LOOKS: &[(&str, &str, [(K, i32); 5])] = &[
+    ("Side by side", "List left, pins and widgets right", [(K::StartList, 0), (K::StartPins, 1), (K::StartWids, 1), (K::StartSearch, 0), (K::StartWidAt, 0)]),
+    ("Like Windows", "Pins first, all apps behind a button", [(K::StartList, 3), (K::StartPins, 1), (K::StartWids, 1), (K::StartSearch, 0), (K::StartWidAt, 1)]),
+    ("One page", "One scroll, search at the bottom", [(K::StartList, 2), (K::StartPins, 1), (K::StartWids, 1), (K::StartSearch, 1), (K::StartWidAt, 0)]),
+    ("Just apps", "Only the app list, as before", [(K::StartList, 2), (K::StartPins, 0), (K::StartWids, 0), (K::StartSearch, 0), (K::StartWidAt, 0)]),
+];
 /// Most scripts one launcher can hold.
 pub const MAX_RUNS: usize = 8;
 
@@ -304,6 +320,11 @@ pub struct Cfg {
     pub zones: [Vec<String>; 3],
     pub pins: Vec<Pin>,
     pub has_pins: bool,
+    /// Apps pinned inside the Start menu. Until these are changed once, the bar's pins stand in.
+    pub start_pins: Vec<Pin>,
+    pub has_start_pins: bool,
+    /// Widgets inside the Start menu as (kind, style).
+    pub start_widgets: Vec<(usize, i32)>,
     pub widgets: Vec<Widget>,
     pub tray: Vec<TrayItem>,
     pub city: String,
@@ -318,6 +339,9 @@ impl Default for Cfg {
             zones: [z("start"), z("apps"), z("line,tray,status,clock")],
             pins: vec![],
             has_pins: false,
+            start_pins: vec![],
+            has_start_pins: false,
+            start_widgets: vec![(CLOCK, 0)],
             widgets: vec![],
             tray: vec![],
             city: String::new(),
@@ -346,10 +370,18 @@ impl Cfg {
         }
     }
     pub fn set(&mut self, k: K, v: i32) { self.set_at(k as usize, v) }
+    pub fn start_apps(&self) -> &[Pin] { if self.has_start_pins { &self.start_pins } else { &self.pins } }
+    /// The bar owns what sits inside the Start menu and on the bar, so another process takes those from disk.
+    pub fn take_pins(&mut self, d: &mut Cfg) {
+        self.pins = std::mem::take(&mut d.pins);
+        self.has_pins = d.has_pins;
+        self.start_pins = std::mem::take(&mut d.start_pins);
+        self.has_start_pins = d.has_start_pins;
+    }
 
     /// Themes and the ini file share this format. Values are clamped, unknown keys ignored, nothing is executed.
     pub fn apply(&mut self, text: &str) {
-        let mut pins_reset = false;
+        let (mut pins_reset, mut start_reset) = (false, false);
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with(';') { continue }
@@ -360,6 +392,17 @@ impl Cfg {
                 let mut p = v.split('|').map(String::from);
                 if let (Some(name), Some(launch), Some(exe)) = (p.next(), p.next(), p.next()) {
                     if !launch.is_empty() { self.pins.push(Pin { name, launch, exe }) }
+                }
+            } else if k == "start_pin" || k == "start_pins_saved" {
+                self.has_start_pins = true;
+                if !start_reset { self.start_pins.clear(); start_reset = true }
+                let p: Vec<&str> = v.split('|').collect();
+                if let [name, launch, exe] = p[..] { if !launch.is_empty() && self.start_pins.len() < MAX_START_PINS { self.start_pins.push(Pin { name: name.into(), launch: launch.into(), exe: exe.into() }) } }
+            } else if k == "start_widgets" {
+                self.start_widgets.clear();
+                for (n, st) in v.split(',').filter_map(|w| w.trim().split_once(':')) {
+                    let Some(i) = START_KINDS.into_iter().find(|i| WKINDS[*i].id == n) else { continue };
+                    if !self.start_widgets.iter().any(|w| w.0 == i) { self.start_widgets.push((i, st.parse::<i32>().unwrap_or(0).clamp(0, WKINDS[i].styles.len() as i32 - 1))) }
                 }
             } else if k == "widget" {
                 if let Some(mut w) = Widget::parse(v).filter(|_| self.widgets.len() < 40) {
@@ -444,7 +487,8 @@ impl Cfg {
     }
     pub fn to_theme(&self) -> String {
         let look = |p: Page| matches!(p, Page::Bar | Page::Icons | Page::Anim | Page::Menus);
-        let skip = ["monitor", "hide_native", "reserve", "win_key", "start_menu", "fps", "previews", "preview_delay"];
+        let skip = ["monitor", "hide_native", "reserve", "win_key", "start_menu", "fps", "previews", "preview_delay",
+            "start_show_pins", "start_show_widgets", "start_widgets_at", "start_search", "start_list", "start_view", "start_place", "start_width", "start_height", "start_columns"];
         let mut s = String::from("; Plume theme\n");
         for (i, m) in META.iter().enumerate() { if look(m.page) && !skip.contains(&m.key) { s += &self.line(i) } }
         s
@@ -453,6 +497,9 @@ impl Cfg {
         let mut s = String::from("; Plume settings. Colors are #AARRGGBB.\n");
         for i in 0..META.len() { s += &self.line(i) }
         for (n, z) in ZN.iter().zip(&self.zones) { s += &format!("{n} = {}\n", z.join(",")) }
+        s += &format!("start_widgets = {}\n", self.start_widgets.iter().map(|(k, st)| format!("{}:{st}", WKINDS[*k].id)).collect::<Vec<_>>().join(","));
+        if self.has_start_pins { s += "start_pins_saved = 1\n" }
+        for p in &self.start_pins { s += &format!("start_pin = {}|{}|{}\n", p.name.replace(['|', '\n'], " "), p.launch, p.exe) }
         for w in &self.widgets { s += &w.line() }
         for t in &self.tray { s += &format!("tray_icon = {}|{}|{}|{}\n", t.id, TN[t.at], t.label.replace(['|', '\n', '\r'], " "), t.exe) }
         if let Some((a, b)) = self.loc { s += &format!("city = {}|{a}|{b}\n", self.city.replace(['|', '\n'], " ")) }
@@ -522,6 +569,29 @@ mod tests {
         assert_eq!(c.v, d.v);
         assert_eq!(c.zones, d.zones);
         assert_eq!(c.pins, d.pins);
+    }
+    #[test]
+    fn start_menu_contents_survive_saving_and_themes() {
+        let pin = |n: &str| Pin { name: n.into(), launch: format!("shell:AppsFolder\\{n}"), exe: String::new() };
+        let mut c = Cfg::default();
+        c.pins.push(pin("Bar"));
+        assert_eq!(c.start_apps(), &[pin("Bar")]);
+        (c.start_pins, c.has_start_pins) = (vec![pin("B"), pin("A")], true);
+        c.start_widgets = vec![(WEATHER, 1), (CLOCK, 2)];
+        c.set(K::StartList, 3);
+        c.set(K::StartW, 900);
+        let mut d = Cfg::default();
+        d.apply(&c.to_ini());
+        assert_eq!((d.start_apps(), &d.start_widgets), (c.start_apps(), &c.start_widgets));
+        apply_theme(&mut d, THEMES[1].1);
+        assert_eq!((d.get(K::StartList), d.get(K::StartW), d.start_pins.len(), d.start_widgets.len()), (3, 900, 2, 2));
+        // Taking everything out is remembered too.
+        (c.start_pins, c.start_widgets) = (vec![], vec![]);
+        let mut d = Cfg::default();
+        d.apply(&c.to_ini());
+        assert!(d.has_start_pins && d.start_apps().is_empty() && d.start_widgets.is_empty());
+        d.apply("start_widgets = clock:99, evil:1, clock:0, timer:0,launch:0");
+        assert_eq!(d.start_widgets, vec![(CLOCK, 3)]);
     }
     #[test]
     fn tray_icons_move_between_places() {

@@ -124,6 +124,29 @@ pub fn activate(h: H) {
         SetForegroundWindow(h as _);
     }
 }
+/// Moves the keyboard to one of Plume's own windows. Windows can refuse that while a game is in front, so there are three ways in.
+pub fn take_focus(h: H) -> bool {
+    // Tests that only look at pictures leave the keyboard with whoever is working at the computer.
+    if cfg!(feature = "test-input") && std::env::var_os("PLUME_NOFOCUS").is_some() { return false }
+    unsafe {
+        let got = || GetForegroundWindow() as H == h;
+        SetForegroundWindow(h as _);
+        // The program that made the latest input may take the foreground. This key has no meaning to anyone.
+        if !got() { send_keys(&[0xE8]); SetForegroundWindow(h as _); }
+        if !got() {
+            let fg = GetForegroundWindow();
+            let (me, it) = (GetCurrentThreadId(), GetWindowThreadProcessId(fg, null_mut()));
+            // Sharing input with a program that hangs would hang the bar too.
+            if it != 0 && it != me && IsHungAppWindow(fg) == 0 && AttachThreadInput(me, it, 1) != 0 {
+                BringWindowToTop(h as _);
+                SetForegroundWindow(h as _);
+                AttachThreadInput(me, it, 0);
+            }
+        }
+        SetFocus(h as _);
+        got()
+    }
+}
 pub fn close(h: H) { unsafe { PostMessageW(h as _, WM_CLOSE, 0, 0); } }
 
 /// Does this one window fill the monitor the way a game, a video or a slide show does?

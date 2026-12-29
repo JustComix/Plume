@@ -2,13 +2,16 @@
 //! Drawing and hit-testing happen together: each control records its rectangle and what it does.
 use crate::skin::{apply_look, Skin, FAMILIES, LOOKS};
 use crate::canvas::*;
+use crate::menus::SCmd;
 use crate::settings::*;
 use crate::win::*;
 use crate::widgets::{self, Data, Timer};
 use crate::{com, online, wins};
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum StartOp { Add, Style(i32), Move(i32), Remove }
 #[derive(Clone, PartialEq, Debug)]
-enum Act { Tab(usize), Theme(usize), Look(usize), Undo, File(String), SaveTheme, Slider(usize), Toggle(usize), Pick(usize), PickBar, FindEnd, Default(usize), ThemeName(String), ThemeDel(String), Licenses, Option(usize, i32), Color(usize), Sv, Hue, Alpha, Swatch(u32), Chip(Option<(usize, usize)>, String), Unchip(usize, usize), Update, Play(usize), Sys(usize), Reset, Bar, Folder, Block, Add(usize), Sel(u32), Del(u32), City, Search, Place(usize), Pace(usize, i32), TrayAt(usize, usize), TrayUp(usize, bool), AlignTo(u32), Align(u32), RunAdd, RunDel(usize), Name(usize) }
+enum Act { StartLook(usize), StartWid(StartOp, usize), StartOpen, Tab(usize), Theme(usize), Look(usize), Undo, File(String), SaveTheme, Slider(usize), Toggle(usize), Pick(usize), PickBar, FindEnd, Default(usize), ThemeName(String), ThemeDel(String), Licenses, Option(usize, i32), Color(usize), Sv, Hue, Alpha, Swatch(u32), Chip(Option<(usize, usize)>, String), Unchip(usize, usize), Update, Play(usize), Sys(usize), Reset, Bar, Folder, Block, Add(usize), Sel(u32), Del(u32), City, Search, Place(usize), Pace(usize, i32), TrayAt(usize, usize), TrayUp(usize, bool), AlignTo(u32), Align(u32), RunAdd, RunDel(usize), Name(usize) }
 
 const TABS: &[(&str, &str)] = &[("\u{E790}", "Themes"), ("\u{E75A}", "Bar"), ("\u{E71D}", "Icons"), ("\u{E80A}", "Layout"), ("\u{F158}", "Widgets"), ("\u{E805}", "Animations"), ("\u{E700}", "Start and menus"), ("\u{E737}", "Windows"), ("\u{E713}", "Behavior")];
 const PAGES: [Option<Page>; 9] = [None, Some(Page::Bar), Some(Page::Icons), None, Some(Page::Widgets), Some(Page::Anim), Some(Page::Menus), Some(Page::Windows), Some(Page::Behavior)];
@@ -114,9 +117,8 @@ impl Ui {
     }
     /// Saves and tells the bar. The bar owns the pins, so take those from disk first.
     fn commit(&mut self) {
-        let disk = Cfg::load();
-        self.cfg.pins = disk.pins;
-        self.cfg.has_pins = disk.has_pins;
+        let mut disk = Cfg::load();
+        self.cfg.take_pins(&mut disk);
         // The bar also adds tray icons as it meets them.
         for t in disk.tray { if !self.cfg.tray.iter().any(|o| o.id == t.id) { self.cfg.tray.push(t) } }
         // Widgets may have been dragged since this window last looked.
@@ -196,6 +198,7 @@ impl Ui {
             t => {
                 let p = PAGES[t].unwrap();
                 if p == Page::Widgets { self.widgets_page(&mut cv, x, cw, &mut y) }
+                if p == Page::Menus { self.start_card(&mut cv, x, cw, &mut y) }
                 self.page(&mut cv, p, x, cw, &mut y);
                 if p == Page::Behavior {
                     self.button(&mut cv, R::new(x, y - 4. * s, 190. * s, 34. * s), &self.known.as_ref().map_or("Check for updates".to_string(), |v| format!("Update to {v}")), Act::Update);
@@ -582,6 +585,63 @@ impl Ui {
         *y += h + 14. * s;
     }
 
+    /// Ready-made Start menus and the widgets inside it.
+    fn start_card(&mut self, cv: &mut Canvas, x: f32, w: f32, y: &mut f32) {
+        let s = self.s;
+        self.head(cv, "Start menu layouts", x, w, y);
+        let (n, gap) = (START_LOOKS.len(), 12. * s);
+        let (lw, lh) = ((w - gap * (n - 1) as f32) / n as f32, 146. * s);
+        for (i, (name, about, set)) in START_LOOKS.iter().enumerate() {
+            let r = R::new(x + i as f32 * (lw + gap), *y, lw, lh);
+            let on = self.cfg.get(K::StartMenu) == 0 && set.iter().all(|(k, v)| self.cfg.get(*k) == *v);
+            cv.rrect(r, 10. * s, if self.hot(r) { 0xFF292C35 } else { CARD });
+            if on { cv.stroke(r, 10. * s, 2. * s, AC) }
+            start_preview(cv, R::new(r.x + 10. * s, r.y + 10. * s, r.w - 20. * s, 72. * s), i, s);
+            cv.text(R::new(r.x + 12. * s, r.y + 86. * s, r.w - 24. * s, 24. * s), name, bold(13. * s), TX, 0, 1);
+            let (a, b) = about.split_at(about.find(", ").map_or(about.len(), |c| c + 1));
+            for (k, t) in [a, b.trim()].iter().enumerate() { cv.text(R::new(r.x + 12. * s, r.y + (107. + 16. * k as f32) * s, r.w - 18. * s, 18. * s), t, font(11. * s), DIM, 0, 1) }
+            self.zones.push((r, Act::StartLook(i)));
+        }
+        *y += lh + 14. * s;
+        self.button(cv, R::new(x, *y, 190. * s, 34. * s), "Open the Start menu", Act::StartOpen);
+        cv.text(R::new(x + 204. * s, *y, w - 204. * s, 34. * s), "Right-click in it to pin apps and add widgets. Drag pins to reorder.", font(12.5 * s), DIM, 0, 1);
+        *y += 54. * s;
+
+        self.head(cv, "Start menu widgets", x, w, y);
+        let all = self.cfg.start_widgets.clone();
+        if !all.is_empty() { cv.rrect(R::new(x, *y, w, all.len() as f32 * 46. * s), 10. * s, CARD) }
+        for (i, (kind, style)) in all.iter().enumerate() {
+            let r = R::new(x, *y, w, 46. * s);
+            if i > 0 { cv.rrect(R::new(x + 16. * s, *y, w - 32. * s, s.max(1.)), 0., LINE) }
+            cv.text(R::new(r.x + 16. * s, r.y, 140. * s, r.h), WKINDS[*kind].name, font(13.5 * s), TX, 0, 1);
+            let mut bx = r.x + 160. * s;
+            for (k, t) in WKINDS[*kind].styles.iter().enumerate() {
+                self.chip_button(cv, R::new(bx, r.y + 8. * s, 84. * s, 30. * s), t, *style == k as i32, Act::StartWid(StartOp::Style(k as i32), i));
+                bx += 90. * s;
+            }
+            for (k, (g, op)) in [("\u{E70E}", StartOp::Move(-1)), ("\u{E70D}", StartOp::Move(1)), ("\u{E74D}", StartOp::Remove)].iter().enumerate() {
+                let live = match op { StartOp::Move(d) => (0..all.len() as i32).contains(&(i as i32 + d)), _ => true };
+                let b = R::new(r.x + r.w - (106. - 32. * k as f32) * s, r.y + 8. * s, 30. * s, 30. * s);
+                if live && self.hot(b) { cv.rrect(b, 6. * s, FIELD) }
+                cv.text(b, g, glyph(11. * s), if live { TX } else { with_alpha(DIM, 0.4) }, 1, 1);
+                if live { self.zones.push((b, Act::StartWid(*op, i))) }
+            }
+            *y += 46. * s;
+        }
+        if !all.is_empty() { *y += 10. * s }
+        let mut bx = x;
+        for k in START_KINDS {
+            if all.iter().any(|w| w.0 == k) { continue }
+            let t = format!("+ {}", WKINDS[k].name);
+            let bw = text_w(&t, font(12.5 * s)) + 26. * s;
+            self.chip_button(cv, R::new(bx, *y, bw, 32. * s), &t, false, Act::StartWid(StartOp::Add, k));
+            bx += bw + 8. * s;
+        }
+        if bx > x { *y += 42. * s }
+        if self.cfg.city.is_empty() && all.iter().any(|w| w.0 == WEATHER) { self.para(cv, "The weather widget needs a city. Set it on the Widgets page.", x, w, y) }
+        *y += 10. * s;
+    }
+
     /// Every tray icon the bar has met, with its place.
     fn tray_card(&mut self, cv: &mut Canvas, x: f32, w: f32, y: &mut f32) {
         let s = self.s;
@@ -795,6 +855,22 @@ impl Ui {
         self.end_name();
         if !matches!(a, Act::City | Act::Search) { self.city = None }
         match a {
+            Act::StartLook(i) => {
+                for (k, v) in START_LOOKS[i].2 { self.cfg.set(k, v) }
+                self.cfg.set(K::StartMenu, 0);
+                self.note = format!("{} layout applied", START_LOOKS[i].0);
+                self.commit();
+            }
+            Act::StartWid(op, i) => {
+                crate::start::edit(&mut self.cfg, match op { StartOp::Add => SCmd::Add(i), StartOp::Style(v) => SCmd::Style(i, v), StartOp::Move(d) => SCmd::Move(i, d), StartOp::Remove => SCmd::Remove(i) });
+                self.commit();
+            }
+            Act::StartOpen => {
+                let b = bar();
+                if b == 0 { self.note = "Start the bar first".into() }
+                // This window has the keyboard, so it has to say who may take it next.
+                unsafe { AllowSetForegroundWindow(wins::pid(b)); PostMessageW(b as _, M_START, 0, 0); }
+            }
             Act::Block => { let inside = self.zones.iter().filter(|z| z.1 == Act::Block).skip(1).any(|z| self.hot(z.0)); if !inside { self.pick = None; self.color = None } }
             Act::Add(k) => self.add_widget(k),
             Act::Sel(id) => self.sel = if self.sel == Some(id) { None } else { Some(id) },
@@ -859,7 +935,7 @@ impl Ui {
             Act::Sys(i) => sys_set(i, !sys_get(i)),
             Act::Reset => {
                 let q = unsafe { MessageBoxW(self.h as _, wide("Reset every Plume setting to its default? Your pinned apps, widgets and saved themes are kept.").as_ptr(), wide("Reset settings").as_ptr(), MB_OKCANCEL | MB_DEFBUTTON2) };
-                if q == IDOK { let old = std::mem::take(&mut self.cfg); (self.cfg.widgets, self.cfg.city, self.cfg.loc, self.cfg.tray) = (old.widgets, old.city, old.loc, old.tray); self.commit_all(); self.note = "Settings reset".into() }
+                if q == IDOK { let old = std::mem::take(&mut self.cfg); (self.cfg.widgets, self.cfg.city, self.cfg.loc, self.cfg.tray, self.cfg.start_widgets) = (old.widgets, old.city, old.loc, old.tray, old.start_widgets); self.commit_all(); self.note = "Settings reset".into() }
             }
             Act::Update => crate::update::open(false),
             Act::Folder => { launch(&dir().to_string_lossy(), ""); }
@@ -898,6 +974,32 @@ fn checker(cv: &mut Canvas, r: R, s: f32) {
     let q = 7. * s;
     let (nx, ny) = ((r.w / q) as i32, (r.h / q) as i32);
     for y in 0..=ny { for x in 0..=nx { if (x + y) % 2 == 0 { let c = R::new(r.x + x as f32 * q, r.y + y as f32 * q, q.min(r.w - x as f32 * q), q.min(r.h - y as f32 * q)); cv.rrect(c, 0., 0xFF7C7C7C) } } }
+}
+
+/// A Start menu in miniature: blue for search, light tiles for pinned apps, a warm card for widgets, dim rows for the app list.
+fn start_preview(cv: &mut Canvas, r: R, i: usize, s: f32) {
+    let get = |k: K| START_LOOKS[i].2.iter().find(|x| x.0 == k).map_or(0, |x| x.1);
+    let (list, pins, wids, low) = (get(K::StartList), get(K::StartPins) == 1, get(K::StartWids) == 1, get(K::StartSearch) == 1);
+    cv.rrect(r, 6. * s, 0xFF121317);
+    let g = 5. * s;
+    let q = r.inset(g);
+    let find = R::new(q.x, if low { q.y + q.h - 7. * s } else { q.y }, q.w, 7. * s);
+    cv.rrect(find, 3.5 * s, with_alpha(AC, 0.75));
+    let mut m = R::new(q.x, if low { q.y } else { q.y + 7. * s + g }, q.w, q.h - 7. * s - g);
+    let rows = |cv: &mut Canvas, a: R| { let mut y = a.y; while y + 4. * s <= a.y + a.h { cv.rrect(R::new(a.x, y, 4. * s, 4. * s), s, 0xFF6A6E7A); cv.rrect(R::new(a.x + 7. * s, y + s, (a.w - 7. * s) * 0.8, 2. * s), s, 0xFF4A4D57); y += 8. * s } };
+    if list == 0 { let a = R::new(m.x, m.y, m.w * 0.36, m.h); rows(cv, a); m.x += a.w + g; m.w -= a.w + g }
+    let mut parts: Vec<u8> = match (wids, get(K::StartWidAt) == 0) { (true, true) => vec![0, 1], (true, false) => vec![1, 0], _ => vec![1] };
+    if !pins { parts.retain(|p| *p != 1) }
+    for p in parts {
+        if p == 0 { cv.rrect(R::new(m.x, m.y, m.w, 13. * s), 3. * s, 0xFFC98A4B); m.y += 13. * s + g; m.h -= 13. * s + g; continue }
+        let (cols, z) = (((m.w + 4. * s) / (13. * s)) as usize, 9. * s);
+        let step = (m.w - z) / (cols.max(2) - 1) as f32;
+        let lines = if list == 2 { 1 } else { 2 };
+        for k in 0..cols * lines { cv.rrect(R::new(m.x + (k % cols) as f32 * step, m.y + (k / cols) as f32 * 13. * s, z, z), 2.5 * s, 0xFFB9BECC) }
+        let h = lines as f32 * 13. * s + 2. * s;
+        m.y += h; m.h -= h;
+    }
+    if list == 2 { rows(cv, m) }
 }
 
 /// A miniature bar drawn from the theme's real values.

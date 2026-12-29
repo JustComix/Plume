@@ -25,6 +25,13 @@ Get `Plume-Setup.exe` from the [latest release](https://github.com/JustComix/Plu
 
 Run `Make setup.cmd` to build `Plume-Setup.exe`, a single file to give to someone else. It installs for their account under `%LOCALAPPDATA%\Programs\Plume`, adds Start menu entries, and can be removed in Windows Settings > Apps. It contains none of your settings.
 
+## Start menu
+
+- Settings > Start and menus has four ready layouts, and a setting for each part: the search box at the top, at the bottom or only while typing; the app list on the left, on the right, below or behind a button; pinned apps and widgets on or off.
+- Right-click inside the Start menu to pin or unpin an app, or to add, restyle, move or remove a widget. Drag pinned apps to reorder them. Until you change them there, they are the same apps as on the bar.
+- The feather opens Plume's settings, the gear opens Windows Settings.
+- "Windows key opens the Plume menu" makes the key open this menu instead of the one of Windows.
+
 ## Layout and fonts
 
 - Settings > Layout has every item of the bar. Drag them between the sections, and add the same item more than once, up to 8 times, such as extra dividers or a second clock. Right-clicking an item on the bar also adds a divider after it or removes it.
@@ -34,7 +41,7 @@ Run `Make setup.cmd` to build `Plume-Setup.exe`, a single file to give to someon
 
 ## Full screen
 
-The bar steps aside while a game, a video or a browser fills its screen, and comes back when you switch to another app, also when that app sits on top of the game.
+The bar steps aside while a game, a video or a browser fills its screen, and comes back when you switch to another app, also when that app sits on top of the game. The Windows key brings the bar up over the game together with the Start menu, and both leave again when you close it. While an app that runs as administrator is in use, Windows does not pass the key on to Plume, so the Start menu of Windows opens instead.
 
 ## Widgets
 
@@ -79,6 +86,7 @@ Icons live on the bar, in the pop-up behind the arrow, or nowhere. Drag them bet
   - Updates: a question to GitHub for the latest version, and the download if you say yes. It sends nothing about you or your settings, and can be turned off.
 - Visualizers analyse the PC's sound output in memory. Nothing is recorded, and the microphone is never opened.
 - Drawing is done on the CPU. The process sleeps while nothing moves.
+- Memory that is no longer needed goes back to Windows after menus close and while a full-screen app covers everything.
 - Settings run as a separate process, so they use no memory once closed.
 - Window minimize effects use live DWM thumbnails, which the compositor scales on the GPU.
 
@@ -97,7 +105,8 @@ To publish a version: raise `version` in `Cargo.toml`, run `Make setup.cmd`, and
 | `app.rs` | The bar: apps, layout, input, drawing |
 | `anim.rs` | Icon effects |
 | `ghost.rs` | Window minimize and close effects |
-| `menus.rs` | Menus, tooltips, Start menu, previews |
+| `menus.rs` | Menus, tooltips, previews |
+| `start.rs` | The Start menu: layout, search, pinned apps, widgets |
 | `widgets.rs` | Desktop widgets: drawing and windows |
 | `audio.rs` | Sound capture and spectrum |
 | `online.rs` | Weather and now playing |
