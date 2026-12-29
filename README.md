@@ -34,7 +34,7 @@ Run `Make setup.cmd` to build `Plume-Setup.exe`, a single file to give to someon
 
 ## Plume Files
 
-A fast file window to use instead of Windows File Explorer. It is off until you turn it on in Settings > Plume Files. File Explorer stays on the PC and works as before.
+A fast file window to use instead of Windows File Explorer. It is off until you turn it on in Settings > Files. File Explorer stays on the PC and works as before.
 
 - **Turning it on** adds a folder button to the bar and lets Windows key + E open Plume Files. Both can be changed in the same place, along with columns, row height, text size, single or double click and colors. It follows the colors of your theme unless you pick your own.
 - **Nothing runs until you open it.** It is a program of its own that ends when you close the window, after finishing copies that are still running.
