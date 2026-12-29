@@ -25,6 +25,7 @@ pub type H = isize;
 const TEST: bool = cfg!(feature = "test-input");
 pub const BAR: &str = if TEST { "PlumeTestBar" } else { "PlumeBar" };
 pub const SETTINGS: &str = if TEST { "PlumeTestSettings" } else { "PlumeSettings" };
+pub const FILES: &str = if TEST { "PlumeTestFiles" } else { "PlumeFiles" };
 pub const TRAY: &str = if TEST { "PlumeTestTray" } else { "Shell_TrayWnd" };
 
 pub const M_RELOAD: u32 = WM_APP + 1;
@@ -63,6 +64,9 @@ pub fn push(e: Ev) {
     Q.with(|q| q.borrow_mut().push_back(e));
     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0); }
 }
+
+/// The oldest waiting event, for windows that also work inside Windows' own loops, such as while being resized.
+pub fn next() -> Option<Ev> { Q.with(|q| q.borrow_mut().pop_front()) }
 
 /// Window procedures only record events. App state is touched from the main loop alone, so there is no re-entrancy.
 pub unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

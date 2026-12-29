@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod canvas;
 mod com;
+mod files;
 mod fmodel;
 mod fonts;
 mod fshell;
@@ -46,6 +47,7 @@ fn main() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
     match std::env::args().nth(1).as_deref() {
         Some("--settings") => ui::run_settings(),
+        Some("--files") => files::run_files(),
         Some("--quit") => unsafe { PostMessageW(bar() as _, M_QUIT, 0, 0); },
         // Test builds only: plays minimize then open on one window. Arguments: window, icon rectangle, effect, milliseconds.
         #[cfg(feature = "test-input")]

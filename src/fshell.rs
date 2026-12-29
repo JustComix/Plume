@@ -15,14 +15,12 @@ use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, Ref, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, HGLOBAL, HWND, LPARAM, LRESULT, POINT, POINTL, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
-use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::*;
 use windows::Win32::UI::Controls::IImageList;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyChangeArray;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::Win32::Storage::FileSystem as fs;
@@ -265,6 +263,8 @@ pub fn icon_key(e: &Entry, full: &str, thumbs: bool) -> IconKey {
     IconKey::Ext(x)
 }
 
+/// The picture of an ordinary folder.
+pub fn folder_image(size: i32) -> Option<Image> { type_icon(None, size) }
 fn type_icon(ext: Option<&str>, size: i32) -> Option<Image> {
     unsafe {
         let (name, attr) = match ext { None => ("folder".to_string(), fs::FILE_ATTRIBUTE_DIRECTORY), Some(x) => (format!("file.{x}"), fs::FILE_ATTRIBUTE_NORMAL) };

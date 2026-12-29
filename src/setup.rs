@@ -9,7 +9,13 @@ const TEST: bool = cfg!(feature = "test-input");
 const NAME: &str = if TEST { "PlumeTest" } else { "Plume" };
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Everything Plume ever writes beside itself.
-const FILES: &[&str] = &["Plume.old.exe", "Plume.failed.exe", "plume.ini", "plume.ini.tmp", "native.state", "plume.log", "Plume.new", "update.state"];
+const FILES: &[&str] = &["Plume.old.exe", "Plume.failed.exe", "plume.ini", "plume.ini.tmp", "native.state", "plume.log", "Plume.new", "update.state", "files.state"];
+/// Names for an old version that still runs, such as in an open file explorer.
+const OLD: [&str; 6] = ["Plume.old.exe", "Plume.old2.exe", "Plume.old3.exe", "Plume.old4.exe", "Plume.old5.exe", "Plume.old6.exe"];
+/// Clears away old versions that are no longer in use.
+pub fn tidy() { for f in OLD.iter().chain(&["Plume.failed.exe"]) { let _ = std::fs::remove_file(settings::dir().join(f)); } }
+/// The first of those names that is free, or can be made free.
+fn aside(dir: &Path) -> PathBuf { OLD.iter().map(|n| dir.join(n)).find(|p| std::fs::remove_file(p).is_ok() || !p.exists()).unwrap_or(dir.join(OLD[0])) }
 
 fn uninst() -> String { format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{NAME}") }
 fn env(k: &str) -> PathBuf { PathBuf::from(std::env::var(k).unwrap_or_default()) }
@@ -69,6 +75,17 @@ fn stop() -> bool {
     false
 }
 
+/// Closes the file explorer. A window that still copies or moves files stays until it is done.
+fn stop_files() -> bool {
+    for i in 0..80 {
+        let v = crate::files::windows();
+        if v.is_empty() { std::thread::sleep(Duration::from_millis(if i > 0 { 500 } else { 0 })); return true }
+        if i % 20 == 0 { for h in v { unsafe { PostMessageW(h as _, WM_CLOSE, 0, 0); } } }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 pub fn install() {
     com::init();
     let (dir, exe) = (home(), home().join("Plume.exe"));
@@ -94,6 +111,12 @@ fn copy(dir: &Path, exe: &Path) -> std::io::Result<()> {
     std::fs::write(&tmp, data)?;
     // The old copy can stay locked for a moment after it quits.
     for _ in 0..20 { if std::fs::rename(&tmp, exe).is_ok() { return Ok(()) } std::thread::sleep(Duration::from_millis(150)) }
+    // An open file explorer may run for hours. It keeps its old copy under another name.
+    let old = aside(dir);
+    if std::fs::rename(exe, &old).is_ok() {
+        if std::fs::rename(&tmp, exe).is_ok() { return Ok(()) }
+        let _ = std::fs::rename(&old, exe);
+    }
     let r = std::fs::rename(&tmp, exe);
     if r.is_err() { let _ = std::fs::remove_file(&tmp); }
     r
@@ -104,7 +127,7 @@ fn copy(dir: &Path, exe: &Path) -> std::io::Result<()> {
 pub fn swap(data: &[u8], version: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = settings::dir();
-    let (new, old) = (dir.join("Plume.new"), dir.join("Plume.old.exe"));
+    let (new, old) = (dir.join("Plume.new"), aside(&dir));
     let start = || std::process::Command::new(&exe).current_dir(&dir).spawn();
     let up = || unsafe { !FindWindowW(wide(BAR).as_ptr(), std::ptr::null()).is_null() };
     // A running program cannot be deleted, but it can be renamed out of the way. The bar clears it at its next start.
@@ -116,7 +139,6 @@ pub fn swap(data: &[u8], version: &str) -> Result<(), String> {
         }
         !exe.exists() && std::fs::rename(&old, &exe).is_ok()
     };
-    let _ = std::fs::remove_file(&old);
     std::fs::write(&new, data).map_err(|e| format!("The new version could not be saved. {e}"))?;
     if let Err(e) = std::fs::rename(&exe, &old) { let _ = std::fs::remove_file(&new); return Err(format!("The old version could not be set aside. {e}")) }
     if let Err(e) = std::fs::rename(&new, &exe) { back(); let _ = std::fs::remove_file(&new); return Err(format!("The new version could not be put in place. {e}")) }
@@ -153,6 +175,7 @@ pub fn uninstall() {
     // Only ever removes what Setup put in place, never a copy kept somewhere else.
     if !same(&dir, &home()) { say("This copy was not installed by Setup. To remove it, quit Plume and delete its folder.", "Plume", MB_ICONINFORMATION); return }
     if !say("Remove Plume, along with its settings and your saved themes?", "Uninstall Plume", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) { return }
+    if !stop_files() { say("Plume Files is still busy with your files. Let it finish, then try again.", "Uninstall Plume", MB_ICONWARNING); return }
     if !stop() { say("Plume is still running. Quit it, then try again.", "Uninstall Plume", MB_ICONWARNING); return }
     wins::restore_native();
     let _ = std::fs::remove_file(menu().join("Plume.lnk"));
@@ -165,6 +188,7 @@ pub fn uninstall() {
         if reg_get_str(RUN, NAME).is_some_and(|v| same(Path::new(v.trim_matches('"')), &exe)) { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(NAME).as_ptr()); }
         if com::get_task(NAME).is_some_and(|x| x.to_lowercase().contains(&escape(&exe.to_string_lossy()).to_lowercase())) { com::set_task(NAME, None); }
     }
+    tidy();
     for f in FILES { let _ = std::fs::remove_file(dir.join(f)); }
     for d in ["pins", "themes"] { let _ = std::fs::remove_dir_all(dir.join(d)); }
     say("Plume was removed.", "Uninstall Plume", MB_ICONINFORMATION);

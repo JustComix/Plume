@@ -13,8 +13,10 @@ enum StartOp { Add, Style(i32), Move(i32), Remove }
 #[derive(Clone, PartialEq, Debug)]
 enum Act { StartLook(usize), StartWid(StartOp, usize), StartOpen, Tab(usize), Theme(usize), Look(usize), Undo, File(String), SaveTheme, Slider(usize), Toggle(usize), Pick(usize), PickBar, FindEnd, Default(usize), ThemeName(String), ThemeDel(String), Licenses, Option(usize, i32), Color(usize), Sv, Hue, Alpha, Swatch(u32), Chip(Option<(usize, usize)>, String), Unchip(usize, usize), Update, Play(usize), Sys(usize), Reset, Bar, Folder, Block, Add(usize), Sel(u32), Del(u32), City, Search, Place(usize), Pace(usize, i32), TrayAt(usize, usize), TrayUp(usize, bool), AlignTo(u32), Align(u32), RunAdd, RunDel(usize), Name(usize) }
 
-const TABS: &[(&str, &str)] = &[("\u{E790}", "Themes"), ("\u{E75A}", "Bar"), ("\u{E71D}", "Icons"), ("\u{E80A}", "Layout"), ("\u{F158}", "Widgets"), ("\u{E805}", "Animations"), ("\u{E700}", "Start and menus"), ("\u{E737}", "Windows"), ("\u{E713}", "Behavior")];
-const PAGES: [Option<Page>; 9] = [None, Some(Page::Bar), Some(Page::Icons), None, Some(Page::Widgets), Some(Page::Anim), Some(Page::Menus), Some(Page::Windows), Some(Page::Behavior)];
+const TABS: &[(&str, &str)] = &[("\u{E790}", "Themes"), ("\u{E75A}", "Bar"), ("\u{E71D}", "Icons"), ("\u{E80A}", "Layout"), ("\u{F158}", "Widgets"), ("\u{E805}", "Animations"), ("\u{E700}", "Start and menus"), ("\u{E737}", "Windows"), ("\u{E713}", "Behavior"), ("\u{E8B7}", "Files")];
+/// The page about the file explorer.
+pub const FILES_TAB: usize = 9;
+const PAGES: [Option<Page>; 10] = [None, Some(Page::Bar), Some(Page::Icons), None, Some(Page::Widgets), Some(Page::Anim), Some(Page::Menus), Some(Page::Windows), Some(Page::Behavior), Some(Page::Files)];
 /// Rows from here on belong to the selected desktop widget instead of the main option table.
 const W0: usize = 10_000;
 /// Names in a list of fonts are drawn in the font they stand for.
@@ -117,6 +119,7 @@ impl Ui {
     }
     /// Saves and tells the bar. The bar owns the pins, so take those from disk first.
     fn commit(&mut self) {
+        self.cfg.tie_files(false);
         let mut disk = Cfg::load();
         self.cfg.take_pins(&mut disk);
         // The bar also adds tray icons as it meets them.
@@ -126,6 +129,7 @@ impl Ui {
         self.cfg.save();
         // Widget-only changes skip the full rebuild of the bar.
         unsafe { PostMessageW(bar() as _, M_RELOAD, self.light as usize, 0); }
+        crate::files::reload();
         self.light = true;
         self.pending = false;
     }
@@ -206,6 +210,7 @@ impl Ui {
                     y += 50. * s;
                 }
                 if p == Page::Windows || p == Page::Behavior { self.sys_card(&mut cv, p == Page::Behavior, x, cw, &mut y) }
+                if p == Page::Files { self.para(&mut cv, "A quick file explorer with tabs. It has its own button on the bar and uses nothing until you open it. Windows File Explorer stays available as always.", x, cw, &mut y) }
                 if p == Page::Windows { self.para(&mut cv, "Borders and corners apply to app windows while Plume runs, and return to normal when it quits.", x, cw, &mut y) }
             }
         }
@@ -909,7 +914,7 @@ impl Ui {
             Act::Option(i, v) => { self.pick = None; self.change(i, v); self.commit(); if self.meta(i).page == Page::Anim { self.play(i) } }
             Act::Color(i) => { self.color = Some(i); self.hsv = to_hsv(self.val(i) as u32) }
             Act::Swatch(c) => if let Some(i) = self.color { let a = match self.val(i) as u32 >> 24 { 0 => 0xff000000, a => a << 24 }; self.change(i, (c | a) as i32); self.hsv = to_hsv(c); self.commit() },
-            Act::Unchip(z, i) => if i < self.cfg.zones[z].len() { self.cfg.zones[z].remove(i); self.commit_all() },
+            Act::Unchip(z, i) => if i < self.cfg.zones[z].len() { self.cfg.zones[z].remove(i); self.cfg.tie_files(true); self.commit_all() },
             Act::Chip(f, c) => { self.chip = Some((f, c)); self.grab = self.mouse; unsafe { SetCapture(self.h as _); } }
             Act::Play(i) => self.play(i),
             Act::Look(i) => { self.undo = Some(self.cfg.clone()); apply_look(&mut self.cfg, i); self.commit_all(); self.note = format!("{} applied", LOOKS[i].0) }
@@ -960,6 +965,7 @@ impl Ui {
                     self.note = format!("That is the limit of {MAX_SAME}");
                 } else {
                     if z >= 0 { let l = &mut self.cfg.zones[z as usize]; l.insert(at.min(l.len()), c) }
+                    self.cfg.tie_files(true);
                     self.commit_all();
                 }
             }
@@ -1082,6 +1088,8 @@ impl Handler for Ui {
                 if self.places.is_empty() { self.places.push(online::Place { name: String::new(), region: "No city found with that name".into(), lat: 0., lon: 0. }) }
                 self.dirty = true;
             }
+            // The file explorer has some of its options in its own window too.
+            M_RELOAD => { let d = Cfg::load(); for i in 0..META.len() { if META[i].page == Page::Files { self.cfg.set_at(i, d.at(i)) } } self.dirty = true }
             M_START => { self.find.clear(); self.tab = e.wp.min(TABS.len() - 1); self.scroll = 0.; self.target = 0.; self.dirty = true }
             WM_KEYDOWN => match e.wp as u16 { VK_ESCAPE => { if self.city.is_none() && self.naming.is_none() && self.theme.is_none() && self.pick.is_none() && self.color.is_none() { self.find.clear() } self.city = None; self.naming = None; self.theme = None; self.pick = None; self.color = None; self.dirty = true } VK_NEXT => { self.target = (self.target + 400. * self.s).min(self.max); self.dirty = true } VK_PRIOR => { self.target = (self.target - 400. * self.s).max(0.); self.dirty = true } _ => {} },
             WM_SIZE => { let (w, h) = ((e.lp & 0xffff) as i32, (e.lp >> 16 & 0xffff) as i32); if w > 0 && h > 0 { self.cv = Canvas::new(w, h); self.draw() } }

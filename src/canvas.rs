@@ -14,7 +14,7 @@ impl Blit {
     pub fn at(cx: f32, cy: f32, w: f32, h: f32) -> Blit { Blit { cx, cy, w, h, rot: 0., alpha: 1., burn: 0., src: [0., 0., 1., 1.] } }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 impl R {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> R { R { x, y, w, h } }
@@ -326,7 +326,13 @@ pub fn bold(size: f32) -> Font { Font { size: size.round() as i32, weight: 600, 
 pub fn glyph(size: f32) -> Font { Font { size: size.round() as i32, weight: 400, glyph: true, face: 0 } }
 
 struct Mask { w: i32, h: i32, px: Vec<u8> }
-thread_local! { static MASKS: RefCell<HashMap<(String, Font, i32), Mask>> = RefCell::new(HashMap::new()); }
+thread_local! {
+    static MASKS: RefCell<HashMap<(String, Font, i32), Mask>> = RefCell::new(HashMap::new());
+    /// Most texts and most bytes to keep, and the bytes in use.
+    static ROOM: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((260, 1_500_000, 0)) };
+}
+/// Lets a window with a lot of text, such as a file list, remember more of it.
+pub fn text_room(count: usize, bytes: usize) { ROOM.set((count, bytes, ROOM.get().2)) }
 
 fn with_mask<T>(s: &str, f: Font, max_w: i32, g: impl FnOnce(&Mask) -> T) -> T {
     MASKS.with(|m| {
@@ -334,14 +340,17 @@ fn with_mask<T>(s: &str, f: Font, max_w: i32, g: impl FnOnce(&Mask) -> T) -> T {
         let key = (s.to_string(), f, max_w);
         if !m.contains_key(&key) {
             // Large clock digits are big, so the cache is limited by size as well as count.
-            if m.len() > 260 || m.values().map(|x| x.px.len()).sum::<usize>() > 1_500_000 { m.clear() }
-            m.insert(key.clone(), render_mask(s, f, max_w));
+            let (most, room, mut used) = ROOM.get();
+            if m.len() > most || used > room { m.clear(); used = 0 }
+            let k = render_mask(s, f, max_w);
+            ROOM.set((most, room, used + k.px.len()));
+            m.insert(key.clone(), k);
         }
         g(&m[&key])
     })
 }
 pub fn text_w(s: &str, f: Font) -> f32 { with_mask(s, f, 4000, |m| m.w as f32) }
-pub fn drop_text_cache() { MASKS.with(|m| { let mut m = m.borrow_mut(); m.clear(); m.shrink_to_fit() }) }
+pub fn drop_text_cache() { MASKS.with(|m| { let mut m = m.borrow_mut(); m.clear(); m.shrink_to_fit(); let r = ROOM.get(); ROOM.set((r.0, r.1, 0)) }) }
 
 fn render_mask(s: &str, f: Font, max_w: i32) -> Mask {
     if s.is_empty() { return Mask { w: 0, h: 0, px: vec![] } }

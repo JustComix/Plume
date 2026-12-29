@@ -10,7 +10,7 @@ pub fn font(size: f32) -> Font { Font { face: crate::fonts::menu(), ..crate::can
 pub fn bold(size: f32) -> Font { Font { face: crate::fonts::menu(), ..crate::canvas::bold(size) } }
 
 #[derive(Clone, Debug)]
-pub enum Cmd { None, Unbar(usize, usize, String), Divider(usize, usize), Launch(String, String), Activate(H), CloseWin(H), NewWindow(String), Pin(String), Unpin(String), CloseAll(String), EndTask(String), Folder(String), Settings, Set(K, i32), TaskMgr, Desktop, Quit, Power(i32), PinApp(String, String), Widget(u32, WCmd), Page(usize), Keys(u16), Start(SCmd) }
+pub enum Cmd { None, Files(crate::files::Do), Unbar(usize, usize, String), Divider(usize, usize), Launch(String, String), Activate(H), CloseWin(H), NewWindow(String), Pin(String), Unpin(String), CloseAll(String), EndTask(String), Folder(String), Settings, Set(K, i32), TaskMgr, Desktop, Quit, Power(i32), PinApp(String, String), Widget(u32, WCmd), Page(usize), Keys(u16), Start(SCmd) }
 #[derive(Clone, Copy, Debug)]
 pub enum WCmd { Style(i32), Lock, Layer, Reset, Remove, Settings, Match, AlignMenu, Align(u32, u32) }
 

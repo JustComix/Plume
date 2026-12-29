@@ -47,6 +47,9 @@ struct Particle { m: f32, c: f32, vm: f32, vc: f32, life: f32, size: f32, color:
 /// Marks the second and later copies of one item, so each has a name of its own.
 const COPY: char = '\u{1}';
 fn plain(id: &str) -> &str { id.split(COPY).next().unwrap_or(id) }
+/// The file explorer's place on the bar. It works like a pinned app, but comes and goes with its setting.
+const FILES_ID: &str = "plume:files";
+fn is_files(id: &str) -> bool { app_id(id) == FILES_ID }
 fn app_id(id: &str) -> &str { plain(id).strip_prefix("app:").unwrap_or("") }
 /// A tray icon on the move between the bar and the pop-up. `to` is the place and the position among the icons there.
 struct TDrag { icon: Icon, from_bar: bool, start: (f32, f32), on: bool, held: Option<Layer>, to: Option<(usize, usize)> }
@@ -70,7 +73,7 @@ pub struct App {
 pub fn run_bar() {
     com::init();
     // Left behind when an update replaced a running copy.
-    for f in ["Plume.old.exe", "Plume.failed.exe"] { let _ = std::fs::remove_file(dir().join(f)); }
+    crate::setup::tidy();
     register(BAR, Some(wndproc));
     register("PlumePopup", Some(wndproc));
     register("PlumeGlass", Some(wndproc));
@@ -166,7 +169,7 @@ impl App {
         unsafe {
             for h in self.hooks.drain(..) { UnhookWinEvent(h); }
             self.set_appbar(false);
-            self.set_winkey(false);
+            self.set_winkey(0);
             self.desks.all.clear();
             if self.styled { for h in self.cache.keys() { wins::style_window(*h, &self.cfg, false, 0., false) } }
         }
@@ -195,7 +198,7 @@ impl App {
         Pin { name, launch: path.into(), exe }
     }
     fn check_pins(&self, all: bool) {
-        let v = self.groups.iter().filter(|g| g.pin).map(|g| crate::pkg::Check { id: g.id.clone(), name: g.name.clone(), launch: g.launch.clone(), exe: g.exe.clone(), new: None }).collect();
+        let v = self.groups.iter().filter(|g| g.pin && g.id != FILES_ID).map(|g| crate::pkg::Check { id: g.id.clone(), name: g.name.clone(), launch: g.launch.clone(), exe: g.exe.clone(), new: None }).collect();
         crate::pkg::check(v, all, self.layer.h);
     }
     /// Takes over what the check found, unless the pin changed in the meantime.
@@ -218,7 +221,7 @@ impl App {
         if any { self.save_pins(); self.refresh() }
     }
     fn save_pins(&mut self) {
-        self.cfg.pins = self.groups.iter().filter(|g| g.pin).map(|g| Pin { name: g.name.clone(), launch: g.launch.clone(), exe: g.exe.clone() }).collect();
+        self.cfg.pins = self.groups.iter().filter(|g| g.pin && g.id != FILES_ID).map(|g| Pin { name: g.name.clone(), launch: g.launch.clone(), exe: g.exe.clone() }).collect();
         self.cfg.save();
     }
 
@@ -283,7 +286,8 @@ impl App {
         self.menu = None; self.preview = None; self.tip = None; self.fly = None;
         self.set_appbar(self.cfg.on(K::Reserve) && self.cfg.get(K::AutoHide) == 0);
         if self.cfg.on(K::HideNative) { wins::hide_native() } else { wins::restore_native() }
-        self.set_winkey(self.cfg.on(K::WinKey));
+        self.set_winkey(self.cfg.get(K::WinKey) | (self.cfg.on(K::FilesOn) && self.cfg.on(K::FilesWinE)) as i32 * 2);
+        self.meet_files();
         if let Some(g) = &mut self.glass { g.stale() }
         self.style_windows();
         self.build();
@@ -327,13 +331,26 @@ impl App {
     }
 
     // ---- model ----
+    /// Puts the file explorer among the apps, or takes it out again.
+    fn meet_files(&mut self) {
+        let (on, at) = (self.cfg.on(K::FilesOn), self.groups.iter().position(|g| g.id == FILES_ID));
+        match at {
+            None if on => self.groups.push(Group { id: FILES_ID.into(), name: "Plume Files".into(), pin: true, launch: FILES_ID.into(), exe: String::new(), wins: vec![], icon: None, accent: 0, attention: false, launched: None }),
+            Some(i) if !on => { self.groups.remove(i); }
+            _ => return,
+        }
+        // Its open windows may sit under another icon.
+        for g in &mut self.groups { g.wins.retain(|h| wins::class(*h) != FILES) }
+        self.refresh();
+    }
     fn refresh(&mut self) {
         let list = wins::list(&mut self.cache);
         let before: Vec<usize> = self.groups.iter().map(|g| g.wins.len()).collect();
         for g in &mut self.groups { g.wins.retain(|h| list.iter().any(|w| w.h == *h)) }
         for w in &list {
             if self.groups.iter().any(|g| g.wins.contains(&w.h)) { continue }
-            let at = self.groups.iter().position(|g| same_app(&g.name, &g.launch, &g.exe, &w.app));
+            let at = if wins::class(w.h) == FILES { self.groups.iter().position(|g| g.id == FILES_ID) } else { None };
+            let at = at.or_else(|| self.groups.iter().position(|g| g.id != FILES_ID && same_app(&g.name, &g.launch, &g.exe, &w.app)));
             let i = at.unwrap_or_else(|| {
                 let store = w.app.starts_with("shell:");
                 let mut name = if store { w.title.clone() } else { stem(&w.app) };
@@ -374,7 +391,8 @@ impl App {
         let (size, mode, tint) = (self.icon_px(), self.cfg.get(K::IconTint), self.cfg.color(K::TintColor));
         for g in &mut self.groups {
             if g.icon.is_some() { continue }
-            let im = com::icon(&g.launch, size).or_else(|| com::icon(&g.exe, size)).or_else(|| g.wins.first().and_then(|h| wins::window_icon(*h, size)));
+            let im = if g.id == FILES_ID { crate::fshell::folder_image(size) } else { None };
+            let im = im.or_else(|| com::icon(&g.launch, size)).or_else(|| com::icon(&g.exe, size)).or_else(|| g.wins.first().and_then(|h| wins::window_icon(*h, size)));
             if let Some(im) = im { let mut im = im.with_sizes(&[rest as i32, (rest * 1.2) as i32]); g.accent = im.accent(); im.recolor(mode, tint); g.icon = Some(Rc::new(im)) }
         }
     }
@@ -759,7 +777,8 @@ impl App {
                     "line" => add(w.clone(), Kind::Line), "stats" => add(w.clone(), Kind::Stats), "status" => add(w.clone(), Kind::Status),
                     "visual" => add(w.clone(), Kind::Visual), "weather" => add(w.clone(), Kind::Weather), "media" => add(w.clone(), Kind::Media),
                     "clock" => add(w.clone(), Kind::Clock), "desktop" => add(w.clone(), Kind::Desktop),
-                    "apps" => for g in &self.groups { add(format!("app:{}", g.id), Kind::App) },
+                    "files" => if self.cfg.on(K::FilesOn) { add(format!("app:{FILES_ID}"), Kind::App) },
+                    "apps" => for g in self.groups.iter().filter(|g| g.id != FILES_ID) { add(format!("app:{}", g.id), Kind::App) },
                     "tray" => {
                         if !self.tray_list(T_MENU).is_empty() { add("traymore".into(), Kind::TrayMore) }
                         for i in self.tray_list(T_BAR) { add(i.key(), Kind::Tray) }
@@ -1043,6 +1062,10 @@ impl App {
         let fx = Fx::Launch(self.cfg.get(K::Launch));
         let Some(g) = self.group(id) else { return };
         g.launched = Some(Instant::now());
+        if g.id == FILES_ID {
+            if g.wins.is_empty() { crate::files::open("") } else { crate::files::another() }
+            return self.play(id, fx)
+        }
         // The app may have been updated since the bar started.
         let new = crate::pkg::heal(&g.name, &g.launch, &g.exe);
         let moved = new.is_some() && g.pin;
@@ -1091,6 +1114,7 @@ impl App {
 
     fn exec(&mut self, c: Cmd) {
         match c {
+            Cmd::Files(_) => open_settings_at(crate::ui::FILES_TAB),
             Cmd::None => {}
             Cmd::Launch(f, a) => {
                 let id = self.groups.iter().find(|g| g.launch == f).map(|g| format!("app:{}", g.id));
@@ -1101,6 +1125,7 @@ impl App {
             Cmd::CloseWin(h) => self.close_window(h),
             Cmd::NewWindow(id) => self.open_app(&id),
             Cmd::Pin(id) => { if let Some(g) = self.group(&id) { g.pin = true; if let Some((l, e)) = crate::pkg::heal(&g.name, &g.launch, &g.exe) { g.launch = l; g.exe = e } } self.save_pins(); self.check_pins(true) }
+            Cmd::Unpin(id) if is_files(&id) => { self.cfg.set(K::FilesOn, 0); self.cfg.tie_files(false); self.cfg.save(); self.apply() }
             Cmd::Unpin(id) => { if let Some(g) = self.group(&id) { g.pin = false } self.save_pins(); self.refresh() }
             Cmd::PinApp(n, l) => self.add_pin(Pin { name: n, launch: l, exe: String::new() }),
             Cmd::CloseAll(id) => { let w = self.group(&id).map(|g| g.wins.clone()).unwrap_or_default(); for h in w { self.close_window(h) } }
@@ -1109,7 +1134,7 @@ impl App {
             Cmd::Settings => open_settings(),
             Cmd::Set(k, v) => { self.cfg.set(k, v); self.cfg.save(); self.apply() }
             // The layout may have changed while the menu was open.
-            Cmd::Unbar(z, n, w) => if self.cfg.zones[z].get(n) == Some(&w) { self.cfg.zones[z].remove(n); self.cfg.save(); self.build() },
+            Cmd::Unbar(z, n, w) => if self.cfg.zones[z].get(n) == Some(&w) { self.cfg.zones[z].remove(n); self.cfg.tie_files(true); self.cfg.save(); self.build() },
             Cmd::Divider(z, n) => if self.cfg.zones.iter().flatten().filter(|w| *w == "line").count() < MAX_SAME { let l = &mut self.cfg.zones[z]; l.insert((n + 1).min(l.len()), "line".into()); self.cfg.save(); self.build() },
             Cmd::TaskMgr => spawn_launch("taskmgr.exe".into(), String::new()),
             Cmd::Desktop => send_keys(&[VK_LWIN, VK_D]),
@@ -1185,7 +1210,8 @@ impl App {
                 if !g.wins.is_empty() { v.push(sep()) }
                 v.push(item("\u{E710}", if g.wins.is_empty() { "Open" } else { "New window" }, Cmd::NewWindow(id.clone())));
                 if g.exe.contains(":\\") { v.push(item("\u{E838}", "Show in folder", Cmd::Folder(g.exe.clone()))) }
-                v.push(if g.pin { item("\u{E77A}", "Unpin from bar", Cmd::Unpin(id.clone())) } else { item("\u{E718}", "Pin to bar", Cmd::Pin(id.clone())) });
+                if g.id == FILES_ID { v.push(item("\u{E713}", "Plume Files settings", Cmd::Files(crate::files::Do::Settings))) }
+                v.push(if g.id == FILES_ID { item("\u{E738}", "Remove from bar", Cmd::Unpin(id.clone())) } else if g.pin { item("\u{E77A}", "Unpin from bar", Cmd::Unpin(id.clone())) } else { item("\u{E718}", "Pin to bar", Cmd::Pin(id.clone())) });
                 if !g.wins.is_empty() { v.push(item("\u{E8BB}", if g.wins.len() > 1 { "Close all windows" } else { "Close window" }, Cmd::CloseAll(id.clone()))) }
                 if g.wins.iter().any(|h| wins::owner(*h).is_some()) { v.push(item("\u{E74D}", "End task", Cmd::EndTask(id))) }
             }
@@ -1266,13 +1292,15 @@ impl App {
         if self.tdrag.is_some() { let p = self.pt(m, c); return self.tray_drag(p.0 + self.layer.x as f32, p.1 + self.layer.y as f32) }
         if let Some(d) = &mut self.drag {
             d.now = (m, c);
-            if !d.on && ((m - d.start.0).abs() > s6 || (c - d.start.1).abs() > s6 * 2.) && (d.id.starts_with("app:") || (unlocked && !d.id.starts_with("tray:"))) { d.on = true; self.preview = None; self.tip = None }
-            if d.on && d.id.starts_with("app:") {
+            if !d.on && ((m - d.start.0).abs() > s6 || (c - d.start.1).abs() > s6 * 2.) && ((d.id.starts_with("app:") && !is_files(&d.id)) || (unlocked && !d.id.starts_with("tray:"))) { d.on = true; self.preview = None; self.tip = None }
+            if d.on && d.id.starts_with("app:") && !is_files(&d.id) {
                 // Live reorder: swap once the pointer passes a neighbour's center.
                 let id = app_id(&d.id).to_string();
                 let home = self.els.iter().find(|e| e.id == d.id).map(|e| (e.zone, e.slot));
                 let from = self.groups.iter().position(|g| g.id == id);
                 let to = self.els.iter().filter(|e| e.kind == Kind::App && !e.dying && Some((e.zone, e.slot)) == home && app_id(&e.id) != id).filter(|e| e.base < m).count();
+                // Counted without the file explorer, which has a place of its own.
+                let to = self.groups.iter().enumerate().filter(|g| g.1.id != FILES_ID).nth(to).map_or(usize::MAX, |g| g.0);
                 if let Some(from) = from { if from != to && to < self.groups.len() { let g = self.groups.remove(from); self.groups.insert(to, g); self.build() } }
             }
             self.dirty = true;
@@ -1297,7 +1325,7 @@ impl App {
         unsafe { ReleaseCapture(); }
         let Some(i) = self.find(&d.id) else { return };
         if !d.on { return self.click(i) }
-        if d.id.starts_with("app:") {
+        if d.id.starts_with("app:") && !is_files(&d.id) {
             // Dragging a pinned, closed app well away from the bar removes it.
             if d.now.1 > self.px(K::Margin) + self.thick() * 2.2 { return self.exec(Cmd::Unpin(d.id)) }
             self.save_pins();
@@ -1436,7 +1464,7 @@ impl App {
             M_PINS => self.fix_pins(),
             M_UPDATE => {
                 // The updater that started this version may still have held the old file when the bar came up.
-                let _ = std::fs::remove_file(dir().join("Plume.old.exe"));
+                crate::setup::tidy();
                 match e.wp {
                     1 => self.upd = crate::update::worth_asking().filter(|v| *v != self.asked),
                     // No connection yet, which is common right after sign-in.
@@ -1457,6 +1485,7 @@ impl App {
             M_ALIGN => self.align(e.wp as u32, (e.lp >> 8) as u32, (e.lp & 255) as u32),
             M_DEMO => self.demo(e.wp),
             M_QUIT | WM_ENDSESSION if e.msg == M_QUIT || e.wp != 0 => unsafe { PostQuitMessage(0) },
+            M_WINKEY if e.wp == 1 => crate::files::open(""),
             M_WINKEY | M_START => self.toggle_start(),
             M_APPS => { if let Some(s) = &mut self.start { s.loaded(); self.apps = s.apps.clone(); self.dirty = true } }
             M_APPBAR => match e.wp as u32 { ABN_FULLSCREENAPP => self.check_fullscreen(), ABN_POSCHANGED => {}, _ => {} },
@@ -1527,7 +1556,10 @@ impl App {
         self.dirty = true;
     }
 
-    fn set_winkey(&mut self, on: bool) {
+    /// 1: the Windows key opens Plume's Start menu, 2: Windows key + E opens the file explorer, 3: both.
+    fn set_winkey(&mut self, what: i32) {
+        KEYS.store(what as u8, std::sync::atomic::Ordering::Relaxed);
+        let on = what != 0;
         if on == (self.winkey != 0) { return }
         if on { self.winkey = winkey_thread(self.layer.h) } else { unsafe { PostThreadMessageW(self.winkey, WM_QUIT, 0, 0); } self.winkey = 0 }
     }
@@ -1764,7 +1796,7 @@ impl App {
             }
         }
         for p in &self.parts { let q = pt(p.m, p.c + off); cv.circle(q.0, q.1, p.size * p.life.sqrt(), with_alpha(p.color, p.life * 0.8)) }
-        if let Some(d) = self.drag.as_ref().filter(|d| d.on && !d.id.starts_with("app:")) {
+        if let Some(d) = self.drag.as_ref().filter(|d| d.on && (!d.id.starts_with("app:") || is_files(&d.id))) {
             if let Some((_, _, x)) = self.drop_spot(d) { cv.rrect(rc(x - 1.5 * s, x + 1.5 * s, m0 + 5. * s, m0 + thick - 5. * s), 1.5 * s, self.cfg.color(K::IndColor)) }
         }
         if let Some((T_BAR, n)) = self.tdrag.as_ref().and_then(|d| d.to) {
@@ -1909,6 +1941,7 @@ pub fn open_settings_at(tab: usize) {
     if let Ok(e) = std::env::current_exe() { let _ = std::process::Command::new(e).args(["--settings", &tab.to_string()]).spawn(); }
 }
 
+
 fn power(i: i32) {
     use windows_sys::Win32::System::{Power::SetSuspendState, Shutdown::LockWorkStation};
     unsafe {
@@ -1934,6 +1967,8 @@ fn net_type() -> u32 {
     }
 }
 
+/// What the keyboard hook listens for, as in `set_winkey`.
+static KEYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The hook runs on its own thread so a busy frame can never delay typing.
 fn winkey_thread(bar: H) -> u32 {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
@@ -1944,8 +1979,16 @@ fn winkey_thread(bar: H) -> u32 {
             let k = &*(l as *const KBDLLHOOKSTRUCT);
             let win = k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32;
             if k.flags & LLKHF_INJECTED == 0 || cfg!(feature = "test-input") {
+                let (what, down) = (KEYS.load(Relaxed), |k: u16| GetAsyncKeyState(k as i32) < 0);
+                if what & 2 != 0 && k.vkCode == 0x45 && w as u32 == WM_KEYDOWN && (down(VK_LWIN) || down(VK_RWIN)) && !down(VK_CONTROL) && !down(VK_SHIFT) && !down(VK_MENU) {
+                    ALONE.store(false, Relaxed);
+                    // Windows never sees the E, so it needs another key to know that this was not the Windows key alone.
+                    send_keys(&[0xE8]);
+                    PostMessageW(BAR.load(Relaxed) as _, M_WINKEY, 1, 0);
+                    return 1;
+                }
                 if w as u32 == WM_KEYDOWN || w as u32 == WM_SYSKEYDOWN { if !win { ALONE.store(false, Relaxed) } else if GetAsyncKeyState(k.vkCode as i32) >= 0 { ALONE.store(true, Relaxed) } }
-                else if win && ALONE.swap(false, Relaxed) {
+                else if win && ALONE.swap(false, Relaxed) && what & 1 != 0 {
                     // An unassigned key press stops Windows from opening its own Start menu.
                     send_keys(&[0xE8]);
                     PostMessageW(BAR.load(Relaxed) as _, M_WINKEY, 0, 0);

@@ -10,7 +10,7 @@ pub enum Kind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Page { Bar, Icons, Widgets, Anim, Menus, Windows, Behavior }
+pub enum Page { Bar, Icons, Widgets, Anim, Menus, Windows, Behavior, Files }
 
 #[derive(Clone, Copy)]
 pub struct Meta {
@@ -147,6 +147,30 @@ settings! {
     ClockSec, "clock_seconds", "Show seconds", Behavior, "Clock and tray", Toggle, 0;
     ClockDate, "clock_date", "Show date", Behavior, "Clock and tray", Toggle, 1;
     Updates, "update_check", "Ask me when a new version is out", Behavior, "Updates", Toggle, 1;
+
+    FilesOn, "files", "Use Plume Files", Files, "Plume Files", Toggle, 0;
+    FilesWinE, "files_win_e", "Windows key + E opens it", Files, "Plume Files", Toggle, 1;
+    FilesTabs, "files_reopen", "Open the same tabs as last time", Files, "Plume Files", Toggle, 1;
+    FilesView, "files_view", "New tabs show", Files, "Layout", Choice(&["Details", "Icons"]), 0;
+    FilesSide, "files_sidebar", "Sidebar", Files, "Layout", Toggle, 1;
+    FilesStatus, "files_status", "Status bar", Files, "Layout", Toggle, 1;
+    FilesRow, "files_row", "Row height", Files, "Layout", Slider(22, 48, "px"), 30;
+    FilesIcon, "files_icon", "Icon size in icon view", Files, "Layout", Slider(48, 256, "px"), 96;
+    FilesFont, "files_font", "Text size", Files, "Layout", Slider(10, 18, "px"), 13;
+    FilesTime, "files_col_time", "Date column", Files, "Layout", Toggle, 1;
+    FilesType, "files_col_type", "Type column", Files, "Layout", Toggle, 1;
+    FilesSize, "files_col_size", "Size column", Files, "Layout", Toggle, 1;
+    FilesClick, "files_open_with", "Open items with", Files, "Files and folders", Choice(&["Double click", "Single click"]), 0;
+    FilesDirs, "files_folders_first", "Folders before files", Files, "Files and folders", Toggle, 1;
+    FilesExt, "files_endings", "Show file endings, such as .jpg", Files, "Files and folders", Toggle, 1;
+    FilesHidden, "files_hidden", "Show hidden items", Files, "Files and folders", Toggle, 0;
+    FilesThumbs, "files_pictures", "Show pictures instead of icons", Files, "Files and folders", Toggle, 1;
+    FilesLook, "files_colors", "Colors", Files, "Look", Choice(&["Same as the menus", "My own"]), 0;
+    FilesBg, "files_bg", "Background", Files, "Look", Color, 0xFF17181Du32;
+    FilesSideBg, "files_side_bg", "Sidebar and tabs", Files, "Look", Color, 0xFF121317u32;
+    FilesText, "files_text", "Text", Files, "Look", Color, 0xFFECEDF1u32;
+    FilesAccent, "files_accent", "Accent", Files, "Look", Color, 0xFF8AB4FFu32;
+    FilesRad, "files_radius", "Corner radius", Files, "Look", Slider(0, 14, "px"), 6;
 }
 
 /// Ready-made lengths for the minimize and open sliders, in milliseconds.
@@ -156,7 +180,7 @@ pub const PACES: &[(&str, i32)] = &[("Fast", 250), ("Normal", 450), ("Relaxed", 
 pub const MAX_SAME: usize = 8;
 /// Widgets the user can place in the three zones.
 pub const WIDGETS: &[(&str, &str)] = &[
-    ("start", "Start"), ("search", "Search"), ("taskview", "Task view"), ("apps", "Apps"), ("line", "Divider"),
+    ("files", "Plume Files"), ("start", "Start"), ("search", "Search"), ("taskview", "Task view"), ("apps", "Apps"), ("line", "Divider"),
     ("tray", "Tray icons"), ("stats", "CPU and RAM"), ("status", "Network and volume"), ("clock", "Clock"), ("desktop", "Show desktop"),
     ("visual", "Audio visualizer"), ("weather", "Weather"), ("media", "Now playing"),
 ];
@@ -447,6 +471,17 @@ impl Cfg {
         for z in &mut self.zones { z.retain(|w| { seen.push(w.clone()); seen.iter().filter(|x| *x == w).count() <= MAX_SAME }) }
     }
 
+    /// The file explorer is on when it is on the bar. After a change of the layout that decides, otherwise the switch does.
+    pub fn tie_files(&mut self, layout: bool) {
+        let there = self.zones.iter().flatten().any(|w| w == "files");
+        if layout { return self.set(K::FilesOn, there as i32) }
+        if there == self.on(K::FilesOn) { return }
+        if there { for z in &mut self.zones { z.retain(|w| w != "files") } return }
+        // In front of the apps is where people look for it.
+        let (z, i) = self.zones.iter().enumerate().find_map(|(z, l)| l.iter().position(|w| w == "apps").map(|i| (z, i))).unwrap_or((1, 0));
+        self.zones[z].insert(i, "files".into());
+    }
+
     /// Puts a tray icon somewhere else, in front of another one or at the end.
     pub fn tray_move(&mut self, id: &str, at: usize, before: Option<&str>) {
         let Some(i) = self.tray.iter().position(|t| t.id == id) else { return };
@@ -510,6 +545,7 @@ impl Cfg {
     pub fn load() -> Cfg {
         let mut c = Cfg::default();
         if let Ok(t) = std::fs::read_to_string(dir().join("plume.ini")) { c.apply(&t) }
+        c.tie_files(false);
         c
     }
     pub fn save(&self) {
