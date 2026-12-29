@@ -1,6 +1,6 @@
 [package]
 name = "plume"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Lightweight Windows 11 taskbar, dock and menu replacement"
 
