@@ -11,7 +11,7 @@ use crate::{com, online, wins};
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum StartOp { Add, Style(i32), Move(i32), Remove }
 #[derive(Clone, PartialEq, Debug)]
-enum Act { StartLook(usize), StartWid(StartOp, usize), StartOpen, Tab(usize), Theme(usize), Look(usize), Undo, File(String), SaveTheme, Slider(usize), Toggle(usize), Pick(usize), PickBar, FindEnd, Default(usize), ThemeName(String), ThemeDel(String), Licenses, Option(usize, i32), Color(usize), Sv, Hue, Alpha, Swatch(u32), Chip(Option<(usize, usize)>, String), Unchip(usize, usize), Update, Play(usize), Sys(usize), Reset, Bar, Folder, Block, Add(usize), Sel(u32), Del(u32), City, Search, Place(usize), Pace(usize, i32), TrayAt(usize, usize), TrayUp(usize, bool), AlignTo(u32), Align(u32), RunAdd, RunDel(usize), Name(usize), EditStart }
+enum Act { StartLook(usize), StartWid(StartOp, usize), StartOpen, Tab(usize), Theme(usize), Look(usize), Undo, File(String), SaveTheme, Slider(usize), Toggle(usize), Pick(usize), PickBar, FindEnd, Default(usize), ThemeName(String), ThemeDel(String), Licenses, Option(usize, i32), Color(usize), Sv, Hue, Alpha, Swatch(u32), Chip(Option<(usize, usize)>, String), Unchip(usize, usize), Update, Play(usize), Sys(usize), Reset, Bar, Folder, Block, Add(usize), Sel(u32), Del(u32), City, Search, Place(usize), Pace(usize, i32), TrayAt(usize, usize), TrayUp(usize, bool), AlignTo(u32), Align(u32), RunAdd, RunDel(usize), Name(usize), EditStart, EditFiles }
 
 const TABS: &[(&str, &str)] = &[("\u{E790}", "Themes"), ("\u{E75A}", "Bar"), ("\u{E71D}", "Icons"), ("\u{E80A}", "Layout"), ("\u{F158}", "Widgets"), ("\u{E805}", "Animations"), ("\u{E700}", "Start and menus"), ("\u{E737}", "Windows"), ("\u{E713}", "Behavior"), ("\u{E8B7}", "Files")];
 /// The page about the file explorer.
@@ -252,6 +252,7 @@ impl Ui {
         let rows: Vec<usize> = META.iter().enumerate().filter(|(_, m)| {
             let mut t = format!("{} {} {}", m.label, m.group, place(m.page)).to_lowercase();
             if let Kind::Choice(c) = m.kind { for n in c { t.push(' '); t += &n.to_lowercase() } }
+            if m.key == "files" { t += " icon color" }
             q.split_whitespace().all(|k| t.contains(k))
         }).map(|(i, _)| i).collect();
         if rows.is_empty() { return self.para(cv, "No setting matches. Items on the bar are on the Layout page, and ready-made looks are on the Themes page.", x, w, y) }
@@ -298,7 +299,9 @@ impl Ui {
         cv.text(R::new(r.x + 16. * s, r.y, r.w * 0.5, r.h), m.label, font(13.5 * s), TX, 0, 1);
         let right = r.x + r.w - 16. * s;
         match m.kind {
-            Kind::Toggle => { self.switch(cv, right, r, v != 0); self.zones.push((r, Act::Toggle(i))) }
+            Kind::Toggle => { self.switch(cv, right, r, v != 0); self.zones.push((r, Act::Toggle(i)));
+                if i == K::FilesOn as usize && v != 0 { self.button(cv, R::new(right - 156. * s, r.y + 7. * s, 100. * s, 32. * s), "Icon color", Act::EditFiles) }
+            }
             Kind::Slider(a, b, u) => {
                 let t = R::new(right - 250. * s, r.y + r.h / 2. - 2. * s, 184. * s, 4. * s);
                 let k = (v - a) as f32 / (b - a) as f32;
@@ -922,6 +925,7 @@ impl Ui {
             Act::Toggle(i) => { self.change(i, 1 - self.val(i)); self.commit() }
             Act::Pick(i) => { self.pick = Some(i); self.pick_top = (self.val(i).max(0) as usize).saturating_sub(5) }
             Act::EditStart => crate::iconed::open("start"),
+            Act::EditFiles => crate::iconed::open("files"),
             // The editor picks "Custom" itself once there is a picture.
             Act::Option(i, v) if i == K::StartIcon as usize && matches!(META[i].kind, Kind::Choice(c) if c[v as usize] == crate::looks::CUSTOM) && self.cfg.start_pic.is_empty() => { self.pick = None; crate::iconed::open("start") }
             Act::Option(i, v) => { self.pick = None; self.change(i, v); self.commit(); if self.meta(i).page == Page::Anim { self.play(i) } }

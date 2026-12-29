@@ -34,7 +34,7 @@ Run `Make setup.cmd` to build `Plume-Setup.exe`, a single file to give to someon
 
 ## Plume Files
 
-A fast file window to use instead of Windows File Explorer. It is off until you turn it on in Settings > Plume Files. While it is on, folders and zip files you open from the bar, the Start menu, search and Plume's own menus open in it too. File Explorer stays on the PC, stays the Windows default for folders and works as before.
+A fast file window to use instead of Windows File Explorer. It is off until you turn it on in Settings > Files. While it is on, folders and zip files you open from the bar, the Start menu, search and Plume's own menus open in it too. File Explorer stays on the PC, stays the Windows default for folders and works as before.
 
 - **Turning it on** adds a folder button to the bar and lets Windows key + E open Plume Files. Both can be changed in the same place, along with columns, row height, text size, single or double click and colors. It follows the colors of your theme unless you pick your own.
 - **Nothing runs until you open it.** It is a program of its own that ends when you close the window, after finishing copies that are still running.
@@ -86,7 +86,7 @@ Right-click a pinned app, the Plume Files button or the Start button and pick Ed
 - a built-in symbol
 - a picture from your PC (PNG, JPG, BMP, GIF, WebP, ICO and whatever else Windows can show), or an icon inside a program. Files can also be dropped on the window
 
-Any of them can be made gray, tinted or one solid color, get a rounded or round background, and be resized. "Back to the original" undoes it all. The Start button can also be set under Settings > Icons.
+Any of them can be made gray, tinted or one solid color, get a rounded or round background, and be resized. "Back to the original" undoes it all. The Start button can also be set under Settings > Icons, and the color of the Plume Files folder under Settings > Files > "Icon color".
 
 Plume keeps its own small copy of a picture, so the file can be moved or deleted afterwards. Choices stay after restarts, Plume updates and app updates, and themes do not change them. If a stored picture is lost or damaged, the app's own icon comes back. Pictures up to 32 MB and 64 megapixels work. SVG drawings do not, and only the first frame of a moving picture is used.
 
