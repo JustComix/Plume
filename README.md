@@ -32,6 +32,25 @@ Run `Make setup.cmd` to build `Plume-Setup.exe`, a single file to give to someon
 - The feather opens Plume's settings, the gear opens Windows Settings.
 - "Windows key opens the Plume menu" makes the key open this menu instead of the one of Windows.
 
+## Plume Files
+
+A fast file window to use instead of Windows File Explorer. It is off until you turn it on in Settings > Plume Files. File Explorer stays on the PC and works as before.
+
+- **Turning it on** adds a folder button to the bar and lets Windows key + E open Plume Files. Both can be changed in the same place, along with columns, row height, text size, single or double click and colors. It follows the colors of your theme unless you pick your own.
+- **Nothing runs until you open it.** It is a program of its own that ends when you close the window, after finishing copies that are still running.
+- **Tabs and two folders side by side:** Ctrl + T opens a tab, middle-click opens a folder in a new one, and files can be dragged between tabs, sides and other programs.
+- **Finding things:** start typing to jump to a name, Ctrl + F filters the folder, and the search can include the folders inside it.
+- **File actions are done by Windows,** with its own progress, "Replace or Skip" and permission windows. Delete goes to the Recycle Bin. Ctrl + Z takes back moves, copies, renames and deletes, as long as the window is open.
+- **More from Windows** in the right-click menu opens the menu of Windows with everything other programs have added.
+
+Known limits:
+
+- When you drag files from Plume Files into File Explorer and a name already exists there, File Explorer shows its "Replace or Skip" question, sometimes behind other windows. Nothing is copied until you answer it.
+- Files that replaced others, or folders that joined others, are left out of undo. Plume Files says so when that happens.
+- An undo that is blocked, because a file with the old name is in the way, stays first in line until that file is gone.
+- Names ending in a dot or a space are shown, but Windows cannot handle them safely, so Plume Files leaves them alone.
+- Phones, cameras and the inside of zip files open in File Explorer or their own program.
+
 ## Layout and fonts
 
 - Settings > Layout has every item of the bar. Drag them between the sections, and add the same item more than once, up to 8 times, such as extra dividers or a second clock. Right-clicking an item on the bar also adds a divider after it or removes it.
@@ -121,6 +140,9 @@ To publish a version: raise `version` in `Cargo.toml`, run `Make setup.cmd`, and
 | `stage.rs` | Draws the genie on the graphics card through DirectComposition |
 | `wins.rs` | Window list, window styling, hiding and restoring the Windows taskbar |
 | `ui.rs` | Settings window |
+| `files.rs` | Plume Files: the window, tabs, input and drawing |
+| `fmodel.rs` | Its lists, sorting, filtering and paths |
+| `fshell.rs` | Its work with Windows: reading folders, file actions, undo, icons, clipboard, dragging |
 | `canvas.rs`, `win.rs`, `com.rs` | Renderer, Win32 plumbing, COM calls |
 
 ## Fonts

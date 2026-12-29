@@ -496,8 +496,9 @@ pub fn act(h: H, job: &Job, silent: bool) -> Outcome {
             let all = done.len();
             let copy = matches!(job, Job::Copy(..));
             let fresh: Vec<(String, String)> = done.into_iter().filter(|d| { let k = low(&d.1); !old.contains(&k) && times[&k] == 1 && (copy || !there(&d.0)) }).collect();
+            out.left = all - fresh.len();
             if !fresh.is_empty() {
-                let (n, left) = (plural(fresh.len()), all - fresh.len());
+                let (n, left) = (plural(fresh.len()), out.left);
                 out.undo = Some(if copy { Undo { what: format!("copying {n}"), job: Job::Recycle(fresh.into_iter().map(|f| f.1).collect()), left } }
                     else { Undo { what: format!("moving {n}"), job: Job::Back(fresh.into_iter().map(|f| (f.1, f.0)).collect()), left } });
             }
@@ -505,16 +506,21 @@ pub fn act(h: H, job: &Job, silent: bool) -> Outcome {
         Job::Recycle(src) => {
             let src = set(src);
             let v: Vec<(String, String)> = log.iter().filter(|l| l.0 == Did::Delete && src.contains(&low(&l.1))).filter_map(|l| Some((l.2.clone()?, l.1.clone()))).collect();
-            if !v.is_empty() { out.undo = Some(Undo { what: format!("deleting {}", plural(v.len())), job: Job::Back(v), left: 0 }) }
+            // Without a Recycle Bin, Windows deletes for good after asking.
+            out.left = log.iter().filter(|l| l.0 == Did::Delete && l.2.is_none() && src.contains(&low(&l.1))).count();
+            if !v.is_empty() { out.undo = Some(Undo { what: format!("deleting {}", plural(v.len())), job: Job::Back(v), left: out.left }) }
         }
-        Job::Erase(_) => {}
+        Job::Erase(src) => { let src = set(src); out.left = log.iter().filter(|l| l.0 == Did::Delete && src.contains(&low(&l.1))).count() }
         Job::Rename(p, new) => if log.iter().any(|l| l.0 == Did::Rename) {
             let now = join(&parent(p), new);
             out.undo = Some(Undo { what: "renaming".into(), job: Job::Rename(now.clone(), leaf(p)), left: 0 });
             out.made = vec![now];
         },
-        Job::Back(v) => { for (from, to) in v {
-            if !there(to) || there(from) { continue }
+        Job::Back(v) => {
+            // Something else may have the old name by now, so only what really moved counts.
+            let moved: HashSet<String> = log.iter().filter(|l| l.0 == Did::Move).map(|l| low(&l.1)).collect();
+            for (from, to) in v {
+            if !moved.contains(&low(from)) || !there(to) || there(from) { continue }
             out.made.push(to.clone());
             // The Recycle Bin keeps a note next to each file about where it came from. That one is out of date now.
             if let Some(i) = from.rfind("\\$R").filter(|_| from.to_lowercase().contains("\\$recycle.bin\\")) {
@@ -775,13 +781,17 @@ pub fn clip(h: H, paths: &[String], cut: bool) -> Result<(), String> {
 pub fn clip_turn() -> u32 { unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() } }
 /// Pastes files into a folder. The program that owns the clipboard can take its time, so this waits beside the window.
 pub fn paste(port: Port, dir: String) {
+    static MOVING: AtomicBool = AtomicBool::new(false);
     let (w, turn) = (Working::new(), clip_turn());
     spawn(move || {
         let _w = w;
         if clip_turn() != turn { port.send(Msg::Note("Something else was copied in the meantime. Paste again.".into())); return }
         match clipboard() {
             Clip::Files(v, cut) => {
-                let turn = clip_turn();
+                if cut && MOVING.swap(true, SeqCst) { port.send(Msg::Note("Those files are already being moved.".into())); return }
+                let _free = After(|| if cut { MOVING.store(false, SeqCst) });
+                // Emptied by the paste before this one, or replaced.
+                if cut && clip_turn() != turn { port.send(Msg::Note("The clipboard has changed. Paste again.".into())); return }
                 let o = act(port.h, &if cut { Job::Move(v, dir) } else { Job::Copy(v, dir) }, false);
                 // The clipboard points at files that are gone now. After a cancel or an error the cut can be pasted again.
                 if cut && o.err.is_none() && !o.stopped { clip_clear(turn) }
@@ -1145,6 +1155,23 @@ mod tests {
         let o = take_back(0, &u, true);
         assert_eq!((l.read("a\\x.txt"), l.read("b\\x.txt"), l.read("to\\x.txt"), l.read("a\\y.txt")), ("-".into(), "-".into(), "from b".into(), "Y".into()));
         assert!(o.err.is_none() && o.undo.is_none() && o.left == 2, "{o:?}");
+    }
+    #[test]
+    fn says_what_cannot_be_undone() {
+        let l = Lab::new("never");
+        let a = l.put("a.txt", "A"); l.put("to/a.txt", "old");
+        let o = run(Job::Copy(vec![a.clone()], l.p("to")));
+        assert!(l.read("to\\a.txt") == "A" && o.undo.is_none() && o.left == 1, "{o:?}");
+        assert_eq!(run(Job::Erase(vec![l.p("to")])).left, 1);
+        let o = run(Job::Recycle(vec![a.clone()]));
+        let u = o.undo.unwrap();
+        let Job::Back(b) = &u.job else { panic!() };
+        sf::remove_file(&b[0].0).unwrap();
+        l.put("a.txt", "new");
+        let o = take_back(0, &u, true);
+        assert!(o.err.is_some() && o.made.is_empty() && o.undo.is_none() && l.read("a.txt") == "new", "{o:?}");
+        let i = b[0].0.rfind("$R").unwrap();
+        sf::remove_file(format!("{}$I{}", &b[0].0[..i], &b[0].0[i + 2..])).unwrap();
     }
     #[test]
     fn undo_can_be_tried_again() {

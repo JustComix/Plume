@@ -458,11 +458,16 @@ impl Files {
                 let undid = o.undid;
                 if let Some(u) = o.undo {
                     if o.err.is_none() && !undid && !matches!(u.job, Job::Rename(..)) { self.note = Some((match u.what.strip_prefix("deleting ") {
+                        Some(n) if u.left > 0 => format!("Moved {n} to the Recycle Bin. The rest is gone for good."),
                         _ if u.left > 0 => format!("Finished. Undo covers {}. The rest replaced or joined something.", u.what),
                         Some(n) => format!("Moved {n} to the Recycle Bin."), None => format!("Finished {}.", u.what) }, Instant::now(), true)) }
                     self.undo.push(u);
-                    if self.undo.len() > 30 { self.undo.remove(0); }
+                } else if o.left > 0 && !undid {
+                    // Keeps its place in the list, so that undo does not quietly take back the action before it.
+                    if o.err.is_none() { self.say("Finished. This cannot be undone.".into()) }
+                    self.undo.push(Undo { what: String::new(), job: Job::Recycle(vec![]), left: o.left });
                 }
+                if self.undo.len() > 30 { self.undo.remove(0); }
                 if let Some(e) = o.err { self.say(e) }
                 else if undid { self.say(if o.stopped { "Stopped. Undo again for the rest.".into() } else if o.left > 0 { format!("Undone, except for {} that replaced or joined something.", if o.left == 1 { "1 item".into() } else { format!("{} items", o.left) }) } else { "Undone.".into() }) }
             }
@@ -574,7 +579,9 @@ impl Files {
             },
             Do::NewFolder => if real { fshell::make(self.port.clone(), path, true) },
             Do::NewFile => if real { fshell::make(self.port.clone(), path, false) },
-            Do::Undo => match self.undo.pop() { Some(u) => { self.note = None; fshell::start_back(self.port.clone(), u); } None => self.say("Nothing to undo here.".into()) },
+            Do::Undo => match self.undo.pop() {
+                Some(u) if u.what.is_empty() => self.say("The last action cannot be undone. Undo again for the one before it.".into()),
+                Some(u) => { self.note = None; fshell::start_back(self.port.clone(), u); } None => self.say("Nothing to undo here.".into()) },
             Do::All => self.pane().v.all(),
             Do::Invert => self.pane().v.invert(),
             Do::Reload => { self.cache.clear(); self.asked.clear(); if deep { self.deep() } else { self.refresh() } fshell::drives(self.port.clone()) }
