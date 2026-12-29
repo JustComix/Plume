@@ -9,7 +9,7 @@ const TEST: bool = cfg!(feature = "test-input");
 const NAME: &str = if TEST { "PlumeTest" } else { "Plume" };
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Everything Plume ever writes beside itself.
-const FILES: &[&str] = &["Plume.old.exe", "Plume.failed.exe", "plume.ini", "plume.ini.tmp", "native.state", "plume.log", "Plume.new", "update.state", "files.state"];
+const FILES: &[&str] = &["Plume.old.exe", "Plume.failed.exe", "plume.ini", "plume.ini.tmp", settings::DAMAGED, "native.state", "plume.log", "Plume.new", "update.state", "files.state"];
 /// Names for an old version that still runs, such as in an open file explorer.
 const OLD: [&str; 6] = ["Plume.old.exe", "Plume.old2.exe", "Plume.old3.exe", "Plume.old4.exe", "Plume.old5.exe", "Plume.old6.exe"];
 /// Clears away old versions that are no longer in use.
@@ -64,10 +64,29 @@ pub fn upgrade_start() {
 /// True for a file such as "Plume-Setup.exe" or "Plume-Setup (1).exe".
 pub fn is_setup() -> bool { std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase().contains("setup"))).unwrap_or(false) }
 
-/// There can be an icon editor for each app.
+/// Closes the icon editors, one for each app at most, and waits until they are gone: while one runs, Plume.exe cannot be deleted.
 fn close_editors() {
-    let mut h = null_mut();
-    for _ in 0..50 { unsafe { h = FindWindowExW(null_mut(), h, wide(ICON).as_ptr(), std::ptr::null()); if h.is_null() { return } PostMessageW(h, WM_CLOSE, 0, 0); } }
+    let mut all: Vec<(u32, HANDLE)> = vec![];
+    for _ in 0..40 {
+        let mut h = null_mut();
+        for _ in 0..200 {
+            unsafe {
+                h = FindWindowExW(null_mut(), h, wide(ICON).as_ptr(), std::ptr::null());
+                if h.is_null() { break }
+                let mut id = 0;
+                GetWindowThreadProcessId(h, &mut id);
+                if !all.iter().any(|p| p.0 == id) { let p = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, id); if !p.is_null() { all.push((id, p)) } }
+                // A window for choosing a picture has to go first, or its editor stays behind without a window.
+                let top = GetLastActivePopup(h);
+                PostMessageW(if top.is_null() { h } else { top }, WM_CLOSE, 0, 0);
+            }
+        }
+        all.retain(|p| unsafe { WaitForSingleObject(p.1, 0) == WAIT_TIMEOUT || { CloseHandle(p.1); false } });
+        if all.is_empty() { return }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // One that hangs has nothing to lose: icons are only written by its Save button.
+    for (_, p) in all { unsafe { TerminateProcess(p, 1); WaitForSingleObject(p, 1000); CloseHandle(p); } }
 }
 /// Closes a running bar and settings window, and waits for the Windows taskbar to come back.
 fn stop() -> bool {
@@ -197,7 +216,9 @@ pub fn uninstall() {
     }
     tidy();
     for f in FILES { let _ = std::fs::remove_file(dir.join(f)); }
-    for d in ["pins", "themes", "icons"] { let _ = std::fs::remove_dir_all(dir.join(d)); }
+    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() { let n = f.file_name().to_string_lossy().to_lowercase(); if n.starts_with("plume.ini.") && n.ends_with(".tmp") { let _ = std::fs::remove_file(f.path()); } }
+    for d in ["pins", "themes"] { let _ = std::fs::remove_dir_all(dir.join(d)); }
+    crate::looks::clear(&dir.join("icons"));
     say("Plume was removed.", "Uninstall Plume", MB_ICONINFORMATION);
     // A running program cannot delete itself, so a hidden command does it a moment later. The folder goes only if it is empty.
     use std::os::windows::process::CommandExt;

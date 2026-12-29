@@ -1,5 +1,7 @@
 //! Every option lives in one table. The table drives defaults, the ini file, themes and the settings UI.
-use std::path::PathBuf;
+use crate::win::{wide, CloseHandle, CreateMutexW, ReleaseMutex, WaitForSingleObject, HANDLE};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -344,6 +346,8 @@ pub struct Pin { pub name: String, pub launch: String, pub exe: String,
 #[derive(Clone)]
 pub struct Cfg {
     v: Vec<i32>,
+    /// The settings file is there but could not be read. These are only the defaults, so they are never saved over it.
+    pub stuck: bool,
     pub zones: [Vec<String>; 3],
     pub pins: Vec<Pin>,
     pub has_pins: bool,
@@ -366,6 +370,7 @@ impl Default for Cfg {
         let z = |s: &str| s.split(',').map(String::from).collect();
         Cfg {
             v: META.iter().map(|m| m.default).collect(),
+            stuck: false,
             zones: [z("start"), z("apps"), z("line,tray,status,clock")],
             pins: vec![],
             has_pins: false,
@@ -407,6 +412,8 @@ impl Cfg {
     pub fn take_pins(&mut self, d: &mut Cfg) {
         self.pins = std::mem::take(&mut d.pins);
         self.has_pins = d.has_pins;
+        // A picture chosen for the Start button comes with its "Custom" setting.
+        if self.start_pic != d.start_pic { self.set(K::StartIcon, d.get(K::StartIcon)) }
         self.start_pic = std::mem::take(&mut d.start_pic);
         self.files_pic = std::mem::take(&mut d.files_pic);
         self.start_pins = std::mem::take(&mut d.start_pins);
@@ -556,18 +563,63 @@ impl Cfg {
         for p in &self.pins { s += &format!("pin = {}|{}|{}{}{}\n", p.name.replace(['|', '\n'], " "), p.launch, p.exe, if p.look.is_empty() { "" } else { "|" }, p.look) }
         s
     }
-    pub fn load() -> Cfg {
+    pub fn load() -> Cfg { Cfg::load_at(&dir().join("plume.ini")) }
+    fn load_at(p: &Path) -> Cfg {
         let mut c = Cfg::default();
-        if let Ok(t) = std::fs::read_to_string(dir().join("plume.ini")) { c.apply(&t) }
+        // Another program, such as a backup, can hold the file for a moment.
+        for i in 0..6 {
+            if i > 0 { std::thread::sleep(Duration::from_millis(40)) }
+            match std::fs::read(p) {
+                Ok(b) => {
+                    // One damaged character costs one line, not everything. The next save replaces the file, so a copy stays behind.
+                    let t = String::from_utf8_lossy(&b);
+                    if b.contains(&0) || matches!(t, std::borrow::Cow::Owned(_)) { let _ = std::fs::write(p.with_file_name(DAMAGED), &b); }
+                    c.apply(&t);
+                    c.stuck = false;
+                    break
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => { c.stuck = false; break }
+                Err(_) => c.stuck = true,
+            }
+        }
         c.tie_files(false);
         c
     }
-    pub fn save(&self) {
-        // Write then rename, so a crash cannot leave half a file.
-        let (tmp, dst) = (dir().join("plume.ini.tmp"), dir().join("plume.ini"));
-        if std::fs::write(&tmp, self.to_ini()).is_ok() { let _ = std::fs::rename(tmp, dst); }
+    /// Takes over what is on disk. While that cannot be read, everything stays as it is.
+    pub fn reload(&mut self) { let c = Cfg::load(); if !c.stuck { *self = c } }
+    /// False when nothing was written.
+    pub fn save(&self) -> bool { self.save_at(&dir().join("plume.ini")) }
+    fn save_at(&self, dst: &Path) -> bool {
+        if self.stuck { return false }
+        let _held = hold();
+        // Write then rename, so a crash cannot leave half a file. Each process has a name of its own for it.
+        let tmp = dst.with_file_name(format!("plume.ini.{}.tmp", std::process::id()));
+        let ok = std::fs::write(&tmp, self.to_ini()).is_ok() && (0..6).any(|i| { if i > 0 { std::thread::sleep(Duration::from_millis(40)) } std::fs::rename(&tmp, dst).is_ok() });
+        if !ok { let _ = std::fs::remove_file(tmp); }
+        ok
+    }
+    /// The icon editor writes chosen icons itself. The bar takes them over before it saves, in case it has not heard of them yet.
+    pub fn take_looks(&mut self, d: &Cfg) {
+        if d.stuck { return }
+        for p in &mut self.pins { if let Some(o) = d.pins.iter().find(|o| o.launch == p.launch && o.name == p.name) { p.look = o.look.clone() } }
+        self.set(K::StartIcon, d.get(K::StartIcon));
+        (self.start_pic, self.files_pic) = (d.start_pic.clone(), d.files_pic.clone());
     }
 }
+/// What is left of a settings file with damaged characters in it.
+pub const DAMAGED: &str = "plume.ini.damaged";
+
+/// Bar, settings, Plume Files and icon editor all write the same file. Whoever reads, changes and saves it holds this, so nobody's change gets lost.
+pub struct Held(HANDLE);
+pub fn hold() -> Held {
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, wide(if cfg!(feature = "test-input") { "PlumeTestSettingsFile" } else { "PlumeSettingsFile" }).as_ptr());
+        // A program that hangs must not stop the others for good.
+        if !h.is_null() { WaitForSingleObject(h, 1000); }
+        Held(h)
+    }
+}
+impl Drop for Held { fn drop(&mut self) { if !self.0.is_null() { unsafe { ReleaseMutex(self.0); CloseHandle(self.0); } } } }
 
 /// Built-in themes. Each one is applied on top of the default look.
 pub const THEMES: &[(&str, &str)] = &[
@@ -623,6 +675,53 @@ mod tests {
         c.set(K::FilesOn, 1);
         c.tie_files(false);
         assert_eq!(has(&c), 1);
+    }
+    /// Losing all pins over one bad character, or over a file that is busy, must not happen.
+    #[test]
+    fn unreadable_settings_are_never_replaced_by_defaults() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("plume-ini-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("plume.ini");
+        // No file yet: ordinary defaults, which may be saved.
+        assert!(!Cfg::load_at(&f).stuck && Cfg::load_at(&f).save_at(&f));
+        let bad = b"icon_size = 61\npins_saved = 1\npin = Caf\xE9|C:\\a.lnk|\npin = B|C:\\b.lnk|\n";
+        std::fs::write(&f, bad).unwrap();
+        let c = Cfg::load_at(&f);
+        assert_eq!((c.stuck, c.pins.len(), c.pins[1].name.as_str(), c.get(K::IconSize)), (false, 2, "B", 61));
+        assert_eq!(std::fs::read(d.join(DAMAGED)).unwrap(), bad);
+        // Held by another program without sharing.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        let mut c = Cfg::load_at(&f);
+        c.set(K::IconSize, 40);
+        assert!(c.stuck && !c.save_at(&f) && !c.clone().save_at(&f));
+        drop(held);
+        assert_eq!(std::fs::read(&f).unwrap(), bad);
+        assert!(!Cfg::load_at(&f).stuck);
+        // A save that fails says so and leaves nothing behind.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        assert!(!Cfg::default().save_at(&f));
+        drop(held);
+        assert_eq!((std::fs::read(&f).unwrap(), std::fs::read_dir(&d).unwrap().count()), (bad.to_vec(), 2));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn the_bar_does_not_undo_a_fresh_icon() {
+        let pin = |n: &str, l: &str| Pin { name: n.into(), launch: format!("C:\\{n}.lnk"), exe: String::new(), look: l.into() };
+        let (mut bar, mut disk) = (Cfg::default(), Cfg::default());
+        bar.pins = vec![pin("New", ""), pin("A", "")];
+        disk.pins = vec![pin("A", "sym:Rocket")];
+        disk.apply("start_icon = Custom\nstart_pic = sym:Heart;solid;FF0000;none;2B2E37;68");
+        disk.has_pins = true;
+        disk.files_pic = "own;gray;8AB4FF;none;2B2E37;100".into();
+        bar.take_looks(&disk);
+        assert_eq!((bar.pins[0].look.as_str(), bar.pins[1].look.as_str()), ("", "sym:Rocket"));
+        assert_eq!((bar.get(K::StartIcon), &bar.start_pic, &bar.files_pic), (disk.get(K::StartIcon), &disk.start_pic, &disk.files_pic));
+        // Unless the file could not be read.
+        let gone = Cfg { stuck: true, ..Cfg::default() };
+        bar.take_looks(&gone);
+        assert_eq!(bar.pins[1].look, "sym:Rocket");
     }
     #[test]
     fn ini_round_trip() {

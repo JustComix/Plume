@@ -9,7 +9,7 @@ use crate::canvas::{bold, font};
 use crate::ghost::{self, CloseGhost, Job};
 use crate::menus::*;
 use crate::start::{self, Apps, Start};
-use crate::settings::{MAX_SAME, WIDGETS, dir, Cfg, Pin, TrayItem, K, T_BAR, T_MENU};
+use crate::settings::{MAX_SAME, WIDGETS, dir, hold, Cfg, Pin, TrayItem, K, T_BAR, T_MENU};
 use crate::tray::{self, Icon, Tray};
 use crate::win::*;
 use crate::run;
@@ -110,16 +110,16 @@ pub fn same_app(name: &str, launch: &str, exe: &str, app: &str) -> bool {
 impl App {
     // ---- lifecycle ----
     fn init(&mut self) {
-        if !self.cfg.has_pins {
+        if !self.cfg.has_pins && !self.cfg.stuck {
             self.import_pins();
             self.cfg.has_pins = true;
             // Two minimize animations would play over each other, so the Windhawk mod wins until the user picks one.
             if other_minimize_mod() { self.cfg.set(K::MinFx, 0) }
-            self.cfg.save();
+            self.keep();
         }
         let mut moved = false;
         for p in &mut self.cfg.pins { if let Some((l, e)) = crate::pkg::moved(&p.launch, &p.exe) { moved |= l != p.launch || e != p.exe; p.launch = l; p.exe = e } }
-        if moved { self.cfg.save() }
+        if moved { self.keep() }
         self.groups = self.cfg.pins.iter().map(|p| Group { id: p.launch.clone(), name: p.name.clone(), pin: true, launch: p.launch.clone(), exe: p.exe.clone(), look: p.look.clone(), wins: vec![], icon: None, accent: 0, attention: false, launched: None }).collect();
         unsafe {
             DragAcceptFiles(self.layer.h as _, 1);
@@ -222,9 +222,15 @@ impl App {
         }
         if any { self.save_pins(); self.refresh() }
     }
+    /// Saves the bar's own changes, on top of icons chosen in the meantime.
+    fn keep(&mut self) {
+        let _held = hold();
+        self.cfg.take_looks(&Cfg::load());
+        self.cfg.save();
+    }
     fn save_pins(&mut self) {
         self.cfg.pins = self.groups.iter().filter(|g| g.pin && g.id != FILES_ID).map(|g| Pin { name: g.name.clone(), launch: g.launch.clone(), exe: g.exe.clone(), look: g.look.clone() }).collect();
-        self.cfg.save();
+        self.keep();
     }
 
     // ---- geometry ----
@@ -522,7 +528,7 @@ impl App {
                 let f = if e.wp & 8 != 0 { Some((wf::SIZE, 5)) } else if w.kind == TIMER && w.style() == 1 && d.timer.since.is_none() { Some((wf::MINS, 1)) } else { None };
                 if let Some((f, by)) = f {
                     self.cfg.widgets[n].set(f, w.v[f] + (up.signum() * by as f32) as i32);
-                    self.cfg.save();
+                    self.keep();
                     if f == wf::SIZE { return self.sync_widgets() }
                 } else if w.kind == CALENDAR { d.cal = (d.cal - up.signum() as i32).clamp(-1200, 1200) }
             }
@@ -534,7 +540,7 @@ impl App {
         self.guide = None;
         let l = &self.desks.all[i].layer;
         (self.cfg.widgets[n].x, self.cfg.widgets[n].y) = (l.x, l.y);
-        self.cfg.save();
+        self.keep();
         self.sync_widgets();
     }
     fn widget_menu(&mut self, w: &Widget, at: (f32, f32)) {
@@ -567,7 +573,7 @@ impl App {
             WCmd::Reset => { if let Some(d) = self.desks.all.iter_mut().find(|d| d.id == id) { d.reset() } self.desks.draw(&self.cfg, false); return }
             WCmd::Settings => return open_settings_at(WIDGET_TAB),
         }
-        self.cfg.save();
+        self.keep();
         self.sync_widgets();
     }
     // ---- tray icons ----
@@ -584,7 +590,7 @@ impl App {
                 None => { let at = if self.cfg.get(K::TrayNew) == 1 { T_BAR } else { T_MENU }; self.cfg.tray.push(TrayItem { id: i.id, at, label, exe: i.exe }); new = true }
             }
         }
-        if new { self.cfg.save() }
+        if new { self.keep() }
     }
     /// Running icons kept in one place, in the user's order.
     fn tray_list(&self, at: usize) -> Vec<Icon> {
@@ -692,7 +698,7 @@ impl App {
         let Some((at, n)) = d.to else { return };
         let before = self.tray_list(at).into_iter().filter(|i| i.id != d.icon.id).nth(n).map(|i| i.id);
         self.cfg.tray_move(&d.icon.id, at, before.as_deref());
-        self.cfg.save();
+        self.keep();
         self.build();
         if self.fly.as_ref().is_some_and(|f| f.icons.is_empty()) { self.fly = None }
     }
@@ -730,7 +736,7 @@ impl App {
         };
         let (x, y) = widgets::aligned(op, t, (d.layer.cv.w, d.layer.cv.h), (d.layer.x, d.layer.y), (8. * s) as i32, side);
         if let Some(w) = self.cfg.widgets.iter_mut().find(|w| w.id == id) { (w.x, w.y) = (x, y) }
-        self.cfg.save();
+        self.keep();
         self.sync_widgets();
     }
     fn align_menu(&mut self, id: u32) {
@@ -926,6 +932,8 @@ impl App {
         if self.quiet() { return self.quiet_tick() }
         use windows_sys::Win32::System::{Power::*, SystemInformation::*};
         self.ticks += 1;
+        // The settings could not be read at the start, so try again now and then.
+        if self.cfg.stuck && self.ticks % 10 == 0 { unsafe { PostMessageW(self.layer.h as _, M_RELOAD, 0, 0); } }
         let old = (self.txt.clock.clone(), self.txt.date.clone(), self.txt.cpu.clone(), self.txt.ram.clone(), self.txt.vol, self.txt.net, self.txt.bat);
         unsafe {
             let mut t: SYSTEMTIME = std::mem::zeroed();
@@ -1138,17 +1146,17 @@ impl App {
             Cmd::CloseWin(h) => self.close_window(h),
             Cmd::NewWindow(id) => self.open_app(&id),
             Cmd::Pin(id) => { if let Some(g) = self.group(&id) { g.pin = true; if let Some((l, e)) = crate::pkg::heal(&g.name, &g.launch, &g.exe) { g.launch = l; g.exe = e } } self.save_pins(); self.check_pins(true) }
-            Cmd::Unpin(id) if is_files(&id) => { self.cfg.set(K::FilesOn, 0); self.cfg.tie_files(false); self.cfg.save(); self.apply() }
-            Cmd::Unpin(id) => { if let Some(g) = self.group(&id) { g.pin = false } self.save_pins(); self.refresh() }
+            Cmd::Unpin(id) if is_files(&id) => { self.cfg.set(K::FilesOn, 0); self.cfg.tie_files(false); self.keep(); self.apply() }
+            Cmd::Unpin(id) => { if let Some(g) = self.group(&id) { g.pin = false; g.look.clear(); g.icon = None } self.save_pins(); self.refresh() }
             Cmd::PinApp(n, l) => self.add_pin(Pin { name: n, launch: l, exe: String::new(), look: String::new() }),
             Cmd::CloseAll(id) => { let w = self.group(&id).map(|g| g.wins.clone()).unwrap_or_default(); for h in w { self.close_window(h) } }
             Cmd::EndTask(id) => { let w = self.group(&id).map(|g| g.wins.clone()).unwrap_or_default(); wins::end_task(&w) }
             Cmd::Folder(p) => if self.cfg.on(K::FilesOn) { crate::files::show(&p) } else { spawn_launch("explorer.exe".into(), format!("/select,\"{p}\"")) },
             Cmd::Settings => open_settings(),
-            Cmd::Set(k, v) => { self.cfg.set(k, v); self.cfg.save(); self.apply() }
+            Cmd::Set(k, v) => { { let _held = hold(); self.cfg.take_looks(&Cfg::load()); self.cfg.set(k, v); self.cfg.save(); } self.apply() }
             // The layout may have changed while the menu was open.
-            Cmd::Unbar(z, n, w) => if self.cfg.zones[z].get(n) == Some(&w) { self.cfg.zones[z].remove(n); self.cfg.tie_files(true); self.cfg.save(); self.build() },
-            Cmd::Divider(z, n) => if self.cfg.zones.iter().flatten().filter(|w| *w == "line").count() < MAX_SAME { let l = &mut self.cfg.zones[z]; l.insert((n + 1).min(l.len()), "line".into()); self.cfg.save(); self.build() },
+            Cmd::Unbar(z, n, w) => if self.cfg.zones[z].get(n) == Some(&w) { self.cfg.zones[z].remove(n); self.cfg.tie_files(true); self.keep(); self.build() },
+            Cmd::Divider(z, n) => if self.cfg.zones.iter().flatten().filter(|w| *w == "line").count() < MAX_SAME { let l = &mut self.cfg.zones[z]; l.insert((n + 1).min(l.len()), "line".into()); self.keep(); self.build() },
             Cmd::TaskMgr => spawn_launch("taskmgr.exe".into(), String::new()),
             Cmd::Desktop => send_keys(&[VK_LWIN, VK_D]),
             Cmd::Quit => unsafe { PostQuitMessage(0) },
@@ -1158,7 +1166,7 @@ impl App {
             Cmd::Keys(k) => send_keys(&[k]),
             Cmd::Start(c) => {
                 start::edit(&mut self.cfg, c);
-                self.cfg.save();
+                self.keep();
                 self.sample();
                 if let Some(s) = &mut self.start { s.refresh(&self.cfg) }
             }
@@ -1352,7 +1360,7 @@ impl App {
             let idx = if from == zone && old < idx { idx - 1 } else { idx };
             let n = self.cfg.zones[zone].len();
             self.cfg.zones[zone].insert(idx.min(n), w);
-            self.cfg.save();
+            self.keep();
             self.build();
         }
         self.dirty = true;
@@ -1475,7 +1483,7 @@ impl App {
                 }
                 _ => {}
             },
-            M_RELOAD if e.wp == 1 => { self.cfg = Cfg::load(); crate::fonts::choose(self.cfg.get(K::Font), self.cfg.get(K::MenuFont)); self.sync_widgets(); self.sizes() }
+            M_RELOAD if e.wp == 1 => { self.cfg.reload(); crate::fonts::choose(self.cfg.get(K::Font), self.cfg.get(K::MenuFont)); self.sync_widgets(); self.sizes() }
             // Sound started or stopped, or new weather or a new track arrived.
             M_PINS => self.fix_pins(),
             M_UPDATE => {
@@ -1490,7 +1498,7 @@ impl App {
             }
             M_WIDGET if e.wp == 1 => { self.desks.draw(&self.cfg, true); self.dirty = true }
             M_WIDGET => { self.sample(); self.desks.draw(&self.cfg, false); self.sizes() }
-            M_RELOAD => { self.cfg = Cfg::load(); crate::fonts::choose(self.cfg.get(K::Font), self.cfg.get(K::MenuFont)); self.apply(); self.tick(); self.build(); if let Some(s) = &mut self.start { s.refresh(&self.cfg) } self.trim_soon(4000) }
+            M_RELOAD => { self.cfg.reload(); crate::fonts::choose(self.cfg.get(K::Font), self.cfg.get(K::MenuFont)); self.apply(); self.tick(); self.build(); if let Some(s) = &mut self.start { s.refresh(&self.cfg) } self.trim_soon(4000) }
             M_DEMO if [K::MinFx, K::MinMs, K::OpenMs].iter().any(|k| *k as usize == e.wp) => {
                 let h = e.lp;
                 if self.demo_win != 0 || wins::class(h) != SETTINGS || unsafe { IsIconic(h as _) } != 0 || ghost::active(h).is_some() { return }

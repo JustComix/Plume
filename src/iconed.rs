@@ -1,7 +1,7 @@
 //! The icon editor. A process of its own, like the settings window: whatever a damaged or huge picture does to it, the bar keeps running.
 use crate::canvas::*;
 use crate::looks::{self, Look, Src, SYMBOLS};
-use crate::settings::{Cfg, Kind, K, META};
+use crate::settings::{hold, Cfg, Kind, K, META};
 use crate::ui::{to_hsv, AC, BG, DIM, FIELD, LINE, SIDE, TX};
 use crate::win::*;
 use crate::{com, wins};
@@ -26,9 +26,14 @@ struct Ed {
     back: bool, hsv: (f32, f32, f32), own: Option<Image>,
     /// Pictures to choose from, each with its name and the tab it is shown in. They are only stored once one is saved.
     pics: Vec<(String, Image, usize)>, syms: HashMap<usize, Image>, shot: Option<Shot>, note: String, bad: bool, loading: bool, dirty: bool, quit: bool,
+    /// The app's own icon was asked for. That counts even when it looks like what the editor began with, such as for an older Start symbol.
+    plain: bool,
 }
 
 fn title(name: &str) -> String { format!("{name} icon") }
+/// Each editor window carries a number that stands for what it edits.
+const MARK: &str = "PlumeIconOf";
+fn mark(t: &str) -> usize { (t.to_lowercase().bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193)) >> 1 | 1) as usize }
 /// Finds what an argument stands for: "start", "files" or what a pin starts.
 fn target(cfg: &Cfg, t: &str) -> Option<(What, String, String, String, String)> {
     Some(match t {
@@ -39,9 +44,14 @@ fn target(cfg: &Cfg, t: &str) -> Option<(What, String, String, String, String)> 
 }
 /// Opens the editor, or brings the one for this icon to the front.
 pub fn open(t: &str) {
-    let Some(x) = target(&Cfg::load(), t) else { return };
-    let h = unsafe { FindWindowW(wide(ICON).as_ptr(), wide(&title(&x.1)).as_ptr()) };
-    if !h.is_null() { return wins::activate(h as H) }
+    if target(&Cfg::load(), t).is_none() { return }
+    let mut h = std::ptr::null_mut();
+    // Two apps can have the same name, so the window's title does not tell.
+    for _ in 0..200 { unsafe {
+        h = FindWindowExW(std::ptr::null_mut(), h, wide(ICON).as_ptr(), std::ptr::null());
+        if h.is_null() { break }
+        if GetPropW(h, wide(MARK).as_ptr()) as usize == mark(t) { return wins::activate(h as H) }
+    } }
     if let Ok(e) = std::env::current_exe() { let _ = std::process::Command::new(e).args(["--icon", t]).spawn(); }
 }
 
@@ -55,15 +65,17 @@ fn opening(cfg: &Cfg, what: &What, line: &str) -> Look {
     if n == custom() { return Look::parse(line).unwrap_or(d) }
     match SYMBOLS.iter().find(|s| s.0 == c[n as usize]) { Some(s) => Look { src: Src::Sym(s.0.into()), size: looks::START_SIZE, ..d }, None => d }
 }
+/// Whether there is anything to save.
+fn changed(look: &Look, first: &Look, plain: bool) -> bool { look != first || plain && *look == Look::default() }
 /// Writes a choice into the settings. False when the app is no longer pinned.
 fn put(c: &mut Cfg, what: &What, name: &str, l: &Look) -> bool {
     let line = l.line();
     match what {
         What::Start => { c.set(K::StartIcon, if line.is_empty() { 0 } else { custom() }); c.start_pic = line }
         What::Files => c.files_pic = line,
-        // An update may have moved the app while the editor was open. Its name stays.
+        // An update may have moved the app while the editor was open. Its name stays, but only counts when no other app shares it.
         What::App(l) => {
-            let Some(i) = c.pins.iter().position(|p| p.launch.eq_ignore_ascii_case(l)).or_else(|| c.pins.iter().position(|p| p.name == name)) else { return false };
+            let Some(i) = c.pins.iter().position(|p| p.launch.eq_ignore_ascii_case(l)).or_else(|| { let mut v = c.pins.iter().enumerate().filter(|p| p.1.name == name); v.next().filter(|_| v.next().is_none()).map(|p| p.0) }) else { return false };
             c.pins[i].look = line;
         }
     }
@@ -79,6 +91,7 @@ pub fn run_icon(t: &str) {
     let (w, h) = ((880. * s) as i32, ((660. * s) as i32).min(work.bottom - work.top - 20));
     set_min_size((850. * s) as i32, (560. * s) as i32);
     let hw = create(ICON, &title(&name), 0, WS_OVERLAPPEDWINDOW, [(work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2, w, h]);
+    unsafe { SetPropW(hw as _, wide(MARK).as_ptr(), mark(t) as _); }
     wins::attr(hw, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
     wins::attr(hw, DWMWA_CAPTION_COLOR, 0x00171312);
     unsafe { windows_sys::Win32::UI::Shell::DragAcceptFiles(hw as _, 1); }
@@ -87,7 +100,7 @@ pub fn run_icon(t: &str) {
     let look = opening(&cfg, &what, &line);
     let mut e = Ed {
         h: hw, cv: Canvas::new(r.right, r.bottom), cfg, s, what, name, launch, exe, first: look.clone(), tab: matches!(look.src, Src::Sym(_)) as usize, look, zones: vec![], mouse: (-1., -1.), drag: None, scroll: 0., target: 0., max: 0.,
-        back: false, hsv: (0., 0., 0.), own: None, pics: vec![], syms: HashMap::new(), shot: None, note: String::new(), bad: false, loading: true, dirty: true, quit: false,
+        back: false, hsv: (0., 0., 0.), own: None, pics: vec![], syms: HashMap::new(), shot: None, note: String::new(), bad: false, loading: true, dirty: true, quit: false, plain: false,
     };
     e.back = e.look.plate > 0 && !e.inked();
     e.hsv = to_hsv(if e.back { e.look.back } else { e.look.ink });
@@ -201,21 +214,27 @@ impl Ed {
             let start = self.what == What::Start;
             self.look.size = if self.look.plate > 0 { 64 } else if sym && start { looks::START_SIZE } else if sym { 90 } else { 100 };
         }
+        self.plain = src == Src::Own;
         self.look.src = src;
         self.dirty = true;
     }
     fn save(&mut self) {
-        if self.look == self.first { return self.close() }
-        if let Src::Pic(n) = &self.look.src {
-            let ok = match self.pics.iter().find(|p| p.0 == *n) { Some(p) => looks::store(&p.1).is_ok(), None => looks::load(n).is_some() };
-            if !ok { return self.say("The picture could not be saved. Is the disk full, or Plume's folder read-only?", true) }
-        }
+        if !changed(&self.look, &self.first, self.plain) { return self.close() }
+        // From here on no other window of Plume may save, or clear away a picture that is not in the settings yet.
+        let _held = hold();
         // The bar may have changed something since the editor opened.
         let mut c = Cfg::load();
+        if c.stuck { return self.say("Plume's settings are in use by another program, so nothing was changed. Try again in a moment.", true) }
+        if let Src::Pic(n) = &self.look.src {
+            match self.pics.iter().find(|p| p.0 == *n) {
+                Some(p) => if looks::store(&p.1).is_err() { return self.say("The picture could not be saved. Is the disk full, or Plume's folder read-only?", true) },
+                None => if looks::load(n).is_none() { return self.say("The picture of this icon is missing. Choose another one.", true) },
+            }
+        }
         if !put(&mut c, &self.what, &self.name, &self.look) { return self.say(format!("{} is no longer pinned to the bar", self.name), true) }
-        c.save();
+        if !c.save() { return self.say("The icon could not be saved. Is the disk full, or Plume's folder read-only?", true) }
         let d = Cfg::load();
-        if (&d.start_pic, &d.files_pic) != (&c.start_pic, &c.files_pic) || d.pins != c.pins || d.get(K::StartIcon) != c.get(K::StartIcon) { return self.say("The icon could not be saved. Is the disk full, or Plume's folder read-only?", true) }
+        if d.stuck || (&d.start_pic, &d.files_pic) != (&c.start_pic, &c.files_pic) || d.pins != c.pins || d.get(K::StartIcon) != c.get(K::StartIcon) { return self.say("The icon could not be saved. Is the disk full, or Plume's folder read-only?", true) }
         looks::sweep(&d);
         unsafe {
             PostMessageW(crate::ui::bar() as _, M_RELOAD, 0, 0);
@@ -436,7 +455,7 @@ impl Ed {
             Act::Size | Act::Sv | Act::Hue => { self.drag = Some(a); unsafe { SetCapture(self.h as _); } self.drag_to() }
             Act::Save => self.save(),
             Act::Cancel => self.close(),
-            Act::Original => { self.look = Look::default(); self.tab = 0; self.say("Press Save to go back to the original", false) }
+            Act::Original => { self.look = Look::default(); self.plain = true; self.tab = 0; self.say("Press Save to go back to the original", false) }
         }
     }
 }
@@ -495,6 +514,11 @@ mod tests {
         assert!(put(&mut c, &b, "B", &Look::default()));
         assert!(c.pins[1].look.is_empty());
         assert!(!put(&mut c, &What::App("x".into()), "X", &l));
+        // Two apps with one name: better no icon than one on the wrong app.
+        c.pins[0].name = "B".into();
+        assert!(!put(&mut c, &b, "B", &l) && c.pins.iter().all(|p| p.look.is_empty()));
+        assert!(put(&mut c, &What::App("d:\\NEW.lnk".into()), "B", &l) && c.pins[0].look.is_empty() && !c.pins[1].look.is_empty());
+        assert!(mark("C:\\A.lnk") == mark("c:\\a.LNK") && mark("C:\\A.lnk") != mark("C:\\B.lnk") && mark("") != 0);
         assert!(put(&mut c, &What::Files, "", &l) && !c.files_pic.is_empty());
     }
     #[test]
@@ -502,6 +526,12 @@ mod tests {
         let mut c = cfg();
         c.apply("start_icon = Rocket");
         assert_eq!(opening(&c, &What::Start, "").src, Src::Sym("Rocket".into()));
+        // Older symbols cannot be edited, but the way back has to work for them too.
+        for n in ["Grid", "Heart"] {
+            c.apply(&format!("start_icon = {n}"));
+            let first = opening(&c, &What::Start, "");
+            assert!(first == Look::default() && !changed(&first, &first, false) && changed(&Look::default(), &first, true), "{n}");
+        }
         let l = Look { color: 3, ink: 0xFF00FF00, ..Look::default() };
         assert!(put(&mut c, &What::Start, "", &l));
         let mut d = Cfg::default();

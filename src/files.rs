@@ -4,7 +4,7 @@ use crate::canvas::*;
 use crate::fmodel::*;
 use crate::fshell::{self, DropHost, IconCache, IconKey, Icons, Job, Msg, Port, Take, Undo, Watch, WORKING};
 use crate::menus::{self, bold, font, item, sep, Cmd, Menu};
-use crate::settings::{Cfg, K};
+use crate::settings::{hold, Cfg, K};
 use crate::win::*;
 use crate::wins;
 use std::cell::{Cell, RefCell};
@@ -671,15 +671,18 @@ impl Files {
     }
     /// Changes one option for good, without losing changes made elsewhere in the meantime.
     fn set(&mut self, k: K, v: i32) {
-        let mut c = Cfg::load();
-        c.set(k, v);
-        c.save();
+        {
+            let _held = hold();
+            let mut c = Cfg::load();
+            c.set(k, v);
+            c.save();
+        }
         self.look();
         unsafe { for (n, light) in [(BAR, 1), (SETTINGS, 0)] { let h = FindWindowW(wide(n).as_ptr(), std::ptr::null()); if !h.is_null() { PostMessageW(h, M_RELOAD, light, 0); } } }
         for h in windows() { if h != self.h { unsafe { PostMessageW(h as _, M_RELOAD, 0, 0); } } }
     }
     fn look(&mut self) {
-        self.cfg = Cfg::load();
+        self.cfg.reload();
         crate::fonts::choose(self.cfg.get(K::Font), self.cfg.get(K::MenuFont));
         let was = self.pal.dark;
         self.pal = pal(&self.cfg);

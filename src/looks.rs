@@ -123,18 +123,28 @@ fn load_at(p: &std::path::Path) -> Option<Image> {
     unbytes(&b)
 }
 pub fn store(im: &Image) -> std::io::Result<()> {
-    if load(&id(im)).is_some() { return Ok(()) }
-    std::fs::create_dir_all(folder())?;
     let (tmp, dst) = (folder().join(format!("{}.tmp", id(im))), folder().join(format!("{}.pic", id(im))));
+    // Stored before: only its date changes, so that it counts as new.
+    if load(&id(im)).is_some() { if let Ok(f) = std::fs::File::options().write(true).open(&dst) { let _ = f.set_modified(std::time::SystemTime::now()); } return Ok(()) }
+    std::fs::create_dir_all(folder())?;
     std::fs::write(&tmp, bytes(im))?;
     std::fs::rename(tmp, dst)
 }
-/// Removes pictures that no icon uses any more.
+/// Removes Plume's own pictures, and the folder if nothing else is in it.
+pub fn clear(folder: &std::path::Path) {
+    clean(folder, &[], 0);
+    let _ = std::fs::remove_dir(folder);
+}
+/// Removes pictures that no icon uses any more. New ones may belong to an editor that is still saving.
 pub fn sweep(cfg: &Cfg) {
     let used: Vec<String> = cfg.pins.iter().map(|p| &p.look).chain([&cfg.start_pic, &cfg.files_pic]).filter_map(|l| match Look::parse(l)?.src { Src::Pic(n) => Some(n), _ => None }).collect();
-    for f in std::fs::read_dir(folder()).into_iter().flatten().flatten().map(|f| f.path()) {
+    clean(&folder(), &used, 300)
+}
+fn clean(folder: &std::path::Path, used: &[String], secs: u64) {
+    let new = |f: &std::path::Path| secs > 0 && f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |d| d.as_secs() < secs));
+    for f in std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()) {
         let n = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        if good_id(&n) && f.extension().is_some_and(|e| e == "pic" || e == "tmp") && !used.contains(&n) { let _ = std::fs::remove_file(f); }
+        if good_id(&n) && f.extension().is_some_and(|e| e == "pic" || e == "tmp") && !used.contains(&n) && !new(&f) { let _ = std::fs::remove_file(f); }
     }
 }
 
@@ -328,6 +338,22 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(load_at(&p).is_none() && t.elapsed().as_secs() < 2);
         std::fs::remove_file(p).unwrap();
+    }
+    #[test]
+    fn clearing_away_spares_new_used_and_foreign_files() {
+        let d = std::env::temp_dir().join(format!("plume-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let put = |n: &str, old: bool| { let f = std::fs::File::create(d.join(n)).unwrap(); if old { f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(900)).unwrap() } };
+        let left = || { let mut v: Vec<_> = std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect(); v.sort(); v };
+        for (n, old) in [("0000000000000001.pic", true), ("0000000000000002.pic", true), ("0000000000000003.pic", false), ("0000000000000004.tmp", true), ("mine.png", true)] { put(n, old) }
+        clean(&d, &["0000000000000002".into()], 300);
+        assert_eq!(left(), ["0000000000000002.pic", "0000000000000003.pic", "mine.png"]);
+        clear(&d);
+        assert_eq!(left(), ["mine.png"]);
+        std::fs::remove_file(d.join("mine.png")).unwrap();
+        clear(&d);
+        assert!(!d.exists());
     }
     #[test]
     fn every_symbol_draws() {

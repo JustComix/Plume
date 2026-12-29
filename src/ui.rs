@@ -120,18 +120,25 @@ impl Ui {
     /// Saves and tells the bar. The bar owns the pins, so take those from disk first.
     fn commit(&mut self) {
         self.cfg.tie_files(false);
+        let _held = hold();
         let mut disk = Cfg::load();
+        if disk.stuck || self.cfg.stuck { return self.unsaved() }
         self.cfg.take_pins(&mut disk);
         // The bar also adds tray icons as it meets them.
         for t in disk.tray { if !self.cfg.tray.iter().any(|o| o.id == t.id) { self.cfg.tray.push(t) } }
         // Widgets may have been dragged since this window last looked.
         for w in &mut self.cfg.widgets { if let Some(d) = disk.widgets.iter().find(|d| d.id == w.id) { (w.x, w.y) = (d.x, d.y) } }
-        self.cfg.save();
+        if !self.cfg.save() { return self.unsaved() }
         // Widget-only changes skip the full rebuild of the bar.
         unsafe { PostMessageW(bar() as _, M_RELOAD, self.light as usize, 0); }
         crate::files::reload();
         self.light = true;
         self.pending = false;
+    }
+    fn unsaved(&mut self) {
+        self.pending = false;
+        self.note = "Not saved: Plume's settings file is in use or read-only".into();
+        self.dirty = true;
     }
     fn change(&mut self, i: usize, v: i32) {
         if self.val(i) != v {
@@ -1109,6 +1116,7 @@ impl Handler for Ui {
             // Plume Files and the icon editor save choices of their own, which this window must not put back.
             M_RELOAD => {
                 let mut d = Cfg::load();
+                if d.stuck { return }
                 for i in 0..META.len() { if META[i].page == Page::Files || i == K::StartIcon as usize { self.cfg.set_at(i, d.at(i)); if let Some(o) = &mut self.undo { o.set_at(i, d.at(i)) } } }
                 self.cfg.take_pins(&mut d);
                 self.dirty = true
@@ -1117,7 +1125,7 @@ impl Handler for Ui {
             WM_KEYDOWN => match e.wp as u16 { VK_ESCAPE => { if self.city.is_none() && self.naming.is_none() && self.theme.is_none() && self.pick.is_none() && self.color.is_none() { self.find.clear() } self.city = None; self.naming = None; self.theme = None; self.pick = None; self.color = None; self.dirty = true } VK_NEXT => { self.target = (self.target + 400. * self.s).min(self.max); self.dirty = true } VK_PRIOR => { self.target = (self.target - 400. * self.s).max(0.); self.dirty = true } _ => {} },
             WM_SIZE => { let (w, h) = ((e.lp & 0xffff) as i32, (e.lp >> 16 & 0xffff) as i32); if w > 0 && h > 0 { self.cv = Canvas::new(w, h); self.draw() } }
             WM_PAINT => self.blit(),
-            WM_ACTIVATE if e.wp & 0xffff != 0 && !self.pending => { self.cfg = Cfg::load(); self.dirty = true }
+            WM_ACTIVATE if e.wp & 0xffff != 0 && !self.pending => { self.cfg.reload(); self.dirty = true }
             WM_TIMER => { unsafe { KillTimer(self.h as _, e.wp); } self.dirty = true }
             WM_CLOSE => { self.end_name(); if self.pending { self.commit() } self.quit = true; unsafe { DestroyWindow(self.h as _); PostQuitMessage(0) } }
             _ => {}
