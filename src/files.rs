@@ -245,7 +245,7 @@ pub fn run_files() {
         for t in f.st.tabs.clone() { let t = f.make_tab(&t); f.tabs.push(t) }
         f.tab = f.st.active.min(f.tabs.len().saturating_sub(1));
     }
-    if !path.is_empty() || f.tabs.is_empty() { f.add_tab(&path) } else { f.show_tab() }
+    if !path.is_empty() || f.tabs.is_empty() { f.bring(&path) } else { f.show_tab() }
     f.draw();
     let hw = f.h;
     APP.with(|a| *a.borrow_mut() = Some(f));
@@ -303,6 +303,14 @@ impl Files {
     }
     fn view(&self, path: &str) -> Pane { Pane::new(View::new(path, self.sort(), self.cfg.get(K::FilesView) == 1, self.cfg.on(K::FilesHidden))) }
     fn make_tab(&self, paths: &[String]) -> Tab { let mut panes: Vec<Pane> = paths.iter().take(2).map(|p| self.view(p)).collect(); if panes.is_empty() { panes.push(self.view("")) } Tab { panes, at: 0 } }
+    /// Shows a folder that came from outside. One that is already open in a tab is not opened twice.
+    fn bring(&mut self, path: &str) {
+        match self.tabs.iter().position(|t| t.panes.len() == 1 && !t.panes[0].v.deep && same(&t.panes[0].v.path, path)) {
+            Some(i) => { self.stop_edit(true); self.tab = i; self.show_tab() }
+            None if !self.tabs.is_empty() && self.here().v.path.is_empty() && self.here().loaded => self.go(path),
+            None => self.add_tab(path),
+        }
+    }
     fn add_tab(&mut self, path: &str) {
         let t = self.make_tab(&[path.to_string()]);
         let at = if self.tabs.is_empty() { 0 } else { self.tab + 1 };
@@ -443,7 +451,7 @@ impl Files {
                 self.refresh();
                 let undid = o.undid;
                 if let Some(u) = o.undo {
-                    if o.err.is_none() && !matches!(u.job, Job::Rename(..)) { self.note = Some((format!("Finished {}.", u.what), Instant::now(), true)) }
+                    if o.err.is_none() && !matches!(u.job, Job::Rename(..)) { self.note = Some((match u.what.strip_prefix("deleting ") { Some(n) => format!("Moved {n} to the Recycle Bin."), None => format!("Finished {}.", u.what) }, Instant::now(), true)) }
                     self.undo.push(u);
                     if self.undo.len() > 30 { self.undo.remove(0); }
                 }
@@ -956,7 +964,10 @@ impl Files {
         // Until the real one is there, the icon of its type or a sign stands in.
         let im = match im { Some(i) => Some(i), None => match self.cache.get(&plain) { Some(Some(i)) => Some(i), _ => None } };
         match im {
-            Some(im) => { let z = (k.1 as f32 / im.w.max(im.h) as f32).min(1.); let mut b = Blit::at(cx.round(), cy.round(), im.w as f32 * z, im.h as f32 * z); if dim { b.alpha = 0.45 } cv.image(im, b) }
+            Some(im) => { let z = (k.1 as f32 / im.w.max(im.h) as f32).min(1.); let mut b = Blit::at(cx.round(), cy.round(), im.w as f32 * z, im.h as f32 * z); if dim { b.alpha = 0.45 }
+                // White paper on a white window: a faint line around it keeps it visible.
+                if !p.dark && !matches!(k.0, IconKey::Thumb(..)) { for (x, y) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)] { cv.image(im, Blit { cx: b.cx + x, cy: b.cy + y, alpha: b.alpha * 0.13, ink: 0xff303848, ..b }) } }
+                cv.image(im, b) }
             None => { let z = k.1 as f32; cv.text(R::new(cx - z / 2., cy - z / 2., z, z), if dir { "\u{E8B7}" } else { "\u{E7C3}" }, glyph(z * 0.8), p.dim, 1, 1) }
         }
     }
@@ -976,7 +987,10 @@ impl Files {
             let q = R::new(r.x, y, r.w, 28. * s);
             if mine { cv.rrect(q, 0., with_alpha(p.accent, 0.13)) }
             let v = &self.tabs[t].panes[i].v;
-            cv.text(R::new(q.x + 14. * s, q.y, q.w - 24. * s, q.h), &if v.path.is_empty() { "Home".to_string() } else { v.path.clone() }, font(12. * s), if mine { p.text } else { p.dim }, 0, 1);
+            // The end of a path says the most, so a long one loses its start.
+            let (mut n, f) = (if v.path.is_empty() { "Home".to_string() } else { v.path.clone() }, font(12. * s));
+            while text_w(&n, f) > q.w - 26. * s { match n.trim_start_matches("...\\").split_once('\\') { Some((_, b)) if !b.is_empty() => n = format!("...\\{b}"), _ => break } }
+            cv.text(R::new(q.x + 14. * s, q.y, q.w - 24. * s, q.h), &n, f, if mine { p.text } else { p.dim }, 0, 1);
             self.zones.push((q, Act::Blank(i)));
             y += q.h;
         }
@@ -1130,7 +1144,7 @@ impl Files {
         let q = self.here();
         let v = &q.v;
         let n = v.order.len();
-        let mut t = format!("{n} {}", if n == 1 { "item" } else { "items" });
+        let mut t = if Self::home(q) || matches!(v.state, State::Failed(_)) || n == 0 && v.state == State::Loading { String::new() } else { format!("{n} {}", if n == 1 { "item" } else { "items" }) };
         if v.deep { t = format!("{n} found{}", if q.busy { format!(", {} looked at", q.scanned) } else if n >= 20_000 { " (showing the first 20,000)".into() } else { String::new() }) } else if !v.filter.is_empty() { t += &format!(" of {}", v.items.len()) }
         let sel = v.picked();
         if !sel.is_empty() {
@@ -1638,7 +1652,7 @@ impl Files {
             WM_COPYDATA => {
                 let v = INBOX.with(|b| std::mem::take(&mut *b.borrow_mut()));
                 if std::mem::take(&mut self.leaving) || unsafe { IsWindowVisible(self.h as _) } == 0 { unsafe { ShowWindow(self.h as _, SW_SHOW); } }
-                for p in v { let p = clean(&p); if !p.is_empty() { if self.here().v.path.is_empty() { self.go(&p) } else { self.add_tab(&p) } } }
+                for p in v { let p = clean(&p); if !p.is_empty() { self.bring(&p) } }
             }
             WM_DEVICECHANGE => fshell::drives(self.port.clone()),
             WM_SETTINGCHANGE => self.look(),

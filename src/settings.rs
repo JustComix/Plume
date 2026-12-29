@@ -581,6 +581,32 @@ pub fn apply_theme(cfg: &mut Cfg, text: &str) {
 mod tests {
     use super::*;
     #[test]
+    fn files_switch_and_layout_agree() {
+        let has = |c: &Cfg| c.zones.iter().flatten().filter(|w| *w == "files").count();
+        let mut c = Cfg::default();
+        assert!(!c.on(K::FilesOn) && has(&c) == 0);
+        c.set(K::FilesOn, 1);
+        c.tie_files(false);
+        c.tie_files(false);
+        assert_eq!(has(&c), 1);
+        let z = c.zones.iter().find(|z| z.iter().any(|w| w == "files")).unwrap();
+        assert_eq!(z.iter().position(|w| w == "files").map(|i| i + 1), z.iter().position(|w| w == "apps"));
+        // Taken off the bar in the layout: the switch follows.
+        for z in &mut c.zones { z.retain(|w| w != "files") }
+        c.tie_files(true);
+        assert!(!c.on(K::FilesOn));
+        // Switched off: the button goes. A bar without any apps on it also works.
+        c.zones[0].push("files".into());
+        c.tie_files(true);
+        c.set(K::FilesOn, 0);
+        c.tie_files(false);
+        assert_eq!(has(&c), 0);
+        for z in &mut c.zones { z.clear() }
+        c.set(K::FilesOn, 1);
+        c.tie_files(false);
+        assert_eq!(has(&c), 1);
+    }
+    #[test]
     fn ini_round_trip() {
         let mut c = Cfg::default();
         c.set(K::IconSize, 61);

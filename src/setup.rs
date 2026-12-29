@@ -197,3 +197,31 @@ pub fn uninstall() {
     let _ = std::process::Command::new("cmd.exe").raw_arg("/D /C \"ping -n 3 127.0.0.1 >nul & del /F /Q \"%PLUME_EXE%\" & rmdir \"%PLUME_DIR%\"\"")
         .env("PLUME_EXE", &exe).env("PLUME_DIR", &dir).current_dir(std::env::temp_dir()).creation_flags(0x08000000).spawn();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A file explorer left open keeps its program file locked. Updating must still work, more than once.
+    #[test]
+    fn a_running_copy_does_not_block_updates() {
+        let dir = std::env::temp_dir().join(format!("plume-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Plume.exe");
+        let ping = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32\\ping.exe");
+        let run = || std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::fs::copy(&ping, &exe).unwrap();
+        let mut a = run();
+        assert_eq!(aside(&dir), dir.join(OLD[0]));
+        copy(&dir, &exe).unwrap();
+        assert!(dir.join(OLD[0]).exists() && std::fs::metadata(&exe).unwrap().len() > 100_000 && a.try_wait().unwrap().is_none());
+        // The first old copy still runs, so the next one needs another name.
+        assert_eq!(aside(&dir), dir.join(OLD[1]));
+        std::fs::copy(&ping, &exe).unwrap();
+        let mut b = run();
+        copy(&dir, &exe).unwrap();
+        assert!(dir.join(OLD[1]).exists() && !dir.join("Plume.new").exists());
+        for c in [&mut a, &mut b] { let _ = c.kill(); let _ = c.wait(); }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

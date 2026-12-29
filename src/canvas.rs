@@ -9,9 +9,11 @@ use std::ptr::null_mut;
 pub struct Image { pub w: i32, pub h: i32, pub px: Vec<u32>, pub small: Vec<Image> }
 
 #[derive(Clone, Copy)]
-pub struct Blit { pub cx: f32, pub cy: f32, pub w: f32, pub h: f32, pub rot: f32, pub alpha: f32, pub burn: f32, pub src: [f32; 4] }
+pub struct Blit { pub cx: f32, pub cy: f32, pub w: f32, pub h: f32, pub rot: f32, pub alpha: f32, pub burn: f32,
+    /// Not 0: only the shape of the picture, in this color.
+    pub ink: u32, pub src: [f32; 4] }
 impl Blit {
-    pub fn at(cx: f32, cy: f32, w: f32, h: f32) -> Blit { Blit { cx, cy, w, h, rot: 0., alpha: 1., burn: 0., src: [0., 0., 1., 1.] } }
+    pub fn at(cx: f32, cy: f32, w: f32, h: f32) -> Blit { Blit { cx, cy, w, h, rot: 0., alpha: 1., burn: 0., ink: 0, src: [0., 0., 1., 1.] } }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -237,6 +239,7 @@ impl Canvas {
                 if side <= 0.004 { continue }
                 let mut p = sample(im, sx + u * sw - 0.5, sy + v * sh - 0.5);
                 if p == 0 { continue }
+                if b.ink != 0 { p = premul(b.ink, (p >> 24) as f32 / 255.) }
                 if b.burn > 0. {
                     // Fire climbs from the bottom with a ragged edge.
                     let n = noise((u * iw * 0.5) as i32, (v * ih * 0.5) as i32) * 0.08 + smooth_noise(u * 9., v * 9.) * 0.25 + smooth_noise(u * 31., v * 31.) * 0.12;
