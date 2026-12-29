@@ -1,0 +1,595 @@
+//! Every option lives in one table. The table drives defaults, the ini file, themes and the settings UI.
+use std::path::PathBuf;
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Slider(i32, i32, &'static str),
+    Choice(&'static [&'static str]),
+    Toggle,
+    Color,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page { Bar, Icons, Widgets, Anim, Menus, Windows, Behavior }
+
+#[derive(Clone, Copy)]
+pub struct Meta {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub page: Page,
+    pub group: &'static str,
+    pub kind: Kind,
+    pub default: i32,
+}
+
+macro_rules! settings {
+    ($($id:ident, $key:literal, $label:literal, $page:ident, $group:literal, $kind:expr, $def:expr;)*) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[repr(usize)]
+        pub enum K { $($id),* }
+        pub static META: &[Meta] = &[$(Meta { key: $key, label: $label, page: Page::$page, group: $group, kind: $kind, default: $def as u32 as i32 }),*];
+    };
+}
+
+use Kind::*;
+pub const HOVER_FX: &[&str] = &["None", "Lift", "Zoom", "Tilt", "Wobble", "Glow"];
+pub const CLICK_FX: &[&str] = &["None", "Bounce", "Jelly", "Press", "Spin", "Flip", "Shake", "Pulse"];
+pub const LAUNCH_FX: &[&str] = &["None", "Bounce", "Pulse", "Spin", "Swing", "Jelly hop"];
+pub const OPEN_FX: &[&str] = &["None", "Pop", "Rise", "Drop in", "Fade", "Spin in", "Stretch"];
+pub const CLOSE_FX: &[&str] = &["None", "Shrink", "Fade", "Fall", "Poof", "Shatter", "Burn", "Rocket", "Spin out"];
+pub const MIN_FX: &[&str] = &["Windows default", "Genie", "Scale to icon", "TV off", "Fall", "Blinds"];
+pub const WCLOSE_FX: &[&str] = &["Windows default", "Shrink", "Burn", "Shatter", "TV off", "Fall"];
+
+settings! {
+    Position, "position", "Screen edge", Bar, "Placement", Choice(&["Bottom", "Top", "Left", "Right"]), 0;
+    Style, "style", "Shape", Bar, "Placement", Choice(&["Dock", "Full width", "Islands"]), 0;
+    Align, "align", "Dock alignment", Bar, "Placement", Choice(&["Start", "Center", "End"]), 1;
+    Monitor, "monitor", "Monitor", Bar, "Placement", Choice(&["Primary", "Second", "Third"]), 0;
+    Margin, "margin", "Gap from screen edge", Bar, "Placement", Slider(0, 60, "px"), 8;
+    SideMargin, "side_margin", "Gap at the ends", Bar, "Placement", Slider(0, 400, "px"), 8;
+    AutoHide, "auto_hide", "Auto-hide", Bar, "Placement", Choice(&["Never", "Always", "When covered"]), 0;
+    Reserve, "reserve", "Keep maximized windows clear of the bar", Bar, "Placement", Toggle, 1;
+    HideNative, "hide_native", "Hide the Windows taskbar", Bar, "Placement", Toggle, 1;
+    PadCross, "pad_cross", "Thickness padding", Bar, "Shape", Slider(2, 40, "px"), 9;
+    PadMain, "pad_main", "End padding", Bar, "Shape", Slider(0, 40, "px"), 8;
+    Radius, "radius", "Corner radius", Bar, "Shape", Slider(0, 60, "px"), 18;
+    Bg, "bg", "Background", Bar, "Color", Color, 0xC81A1B22u32;
+    Bg2, "bg2", "Gradient color", Bar, "Color", Color, 0xC8101117u32;
+    Gradient, "gradient", "Gradient", Bar, "Color", Choice(&["Off", "Vertical", "Horizontal"]), 1;
+    Blur, "blur", "Blur behind the bar", Bar, "Color", Toggle, 0;
+    Finish, "finish", "Material", Bar, "Color", Choice(crate::skin::FINISHES), 0;
+    BorderW, "border_width", "Border width", Bar, "Color", Slider(0, 6, "px"), 1;
+    Border, "border", "Border color", Bar, "Color", Color, 0x30FFFFFFu32;
+    Gloss, "gloss", "Top highlight", Bar, "Color", Toggle, 0;
+    Shadow, "shadow", "Shadow size", Bar, "Color", Slider(0, 40, "px"), 14;
+    ShadowA, "shadow_opacity", "Shadow strength", Bar, "Color", Slider(0, 100, "%"), 45;
+
+    IconSize, "icon_size", "Icon size", Icons, "Size", Slider(16, 96, "px"), 38;
+    Spacing, "spacing", "Icon spacing", Icons, "Size", Slider(0, 40, "px"), 10;
+    Magnify, "magnify", "Magnify on hover", Icons, "Size", Slider(100, 250, "%"), 140;
+    MagRange, "magnify_range", "Magnify reach", Icons, "Size", Slider(1, 6, "icons"), 3;
+    IconTint, "icon_tint", "Icon coloring", Icons, "Look", Choice(&["Original", "Grayscale", "Tinted"]), 0;
+    TintColor, "tint_color", "Tint color", Icons, "Look", Color, 0xFF8AB4FFu32;
+    TileRadius, "tile_radius", "Highlight corner radius", Icons, "Look", Slider(0, 40, "px"), 10;
+    HoverTile, "hover_tile", "Hover highlight", Icons, "Look", Color, 0x18FFFFFFu32;
+    ActiveTile, "active_tile", "Active window highlight", Icons, "Look", Color, 0x24FFFFFFu32;
+    Labels, "labels", "Text labels", Icons, "Text", Choice(&["Off", "Running apps", "Active app"]), 0;
+    Text, "text", "Text and symbol color", Icons, "Text", Color, 0xFFF1F2F6u32;
+    Font, "font", "Font", Icons, "Text", Choice(crate::fonts::NAMES), 0;
+    FontSize, "font_size", "Text size", Icons, "Text", Slider(9, 24, "px"), 13;
+    StartIcon, "start_icon", "Start button symbol", Icons, "Text", Choice(&["Windows", "Grid", "Ring", "Star", "Heart", "Flag"]), 0;
+    Indicator, "indicator", "Running indicator", Icons, "Indicator", Choice(&["None", "Dots", "Line", "Pill", "Glow", "Ring"]), 3;
+    IndColor, "indicator_color", "Indicator color", Icons, "Indicator", Color, 0xFF8AB4FFu32;
+    IndAuto, "indicator_auto", "Match each icon's color", Icons, "Indicator", Toggle, 0;
+    IndSize, "indicator_size", "Indicator size", Icons, "Indicator", Slider(2, 10, "px"), 4;
+    IndNear, "indicator_near", "Move closer to the app", Icons, "Indicator", Slider(0, 100, "%"), 0;
+
+    WidgetsOn, "widgets_on", "Show desktop widgets", Widgets, "All widgets", Toggle, 1;
+    VizFps, "visualizer_fps", "Visualizer frame rate", Widgets, "All widgets", Choice(&["30", "60", "120"]), 1;
+    TempUnit, "temperature", "Temperature", Widgets, "All widgets", Choice(&["Automatic", "Celsius", "Fahrenheit"]), 0;
+    SnapGrid, "snap_grid", "Snap widgets to a grid", Widgets, "Arranging", Toggle, 1;
+    ShowGrid, "show_grid", "Show the grid while dragging", Widgets, "Arranging", Toggle, 1;
+    GridStep, "grid_size", "Grid spacing", Widgets, "Arranging", Slider(5, 100, "px"), 20;
+    BarViz, "bar_visualizer", "Visualizer style on the bar", Widgets, "Widgets on the bar", Choice(&["Bars", "Mirrored bars", "LED blocks", "Wave", "Mountains"]), 1;
+    BarVizW, "bar_visualizer_width", "Visualizer width on the bar", Widgets, "Widgets on the bar", Slider(40, 600, "px"), 130;
+    BarViz1, "bar_visualizer_color", "Visualizer color", Widgets, "Widgets on the bar", Color, 0xFF8AB4FFu32;
+    BarViz2, "bar_visualizer_color2", "Visualizer second color", Widgets, "Widgets on the bar", Color, 0xFFB18CFFu32;
+
+    Speed, "speed", "Animation speed", Anim, "General", Slider(25, 300, "%"), 100;
+    Fps, "fps", "Frame rate limit", Anim, "General", Choice(&["60", "120", "144", "240"]), 2;
+    Intro, "intro", "Icons cascade in at startup", Anim, "General", Toggle, 1;
+    Hover, "hover_fx", "Hover", Anim, "Icons", Choice(HOVER_FX), 1;
+    Click, "click_fx", "Click", Anim, "Icons", Choice(CLICK_FX), 2;
+    Launch, "launch_fx", "While an app launches", Anim, "Icons", Choice(LAUNCH_FX), 1;
+    Open, "open_fx", "App icon appears", Anim, "Icons", Choice(OPEN_FX), 1;
+    Close, "close_fx", "App closes", Anim, "Icons", Choice(CLOSE_FX), 4;
+    Attention, "attention_fx", "App wants attention", Anim, "Icons", Choice(LAUNCH_FX), 4;
+    BounceH, "bounce_height", "Bounce height", Anim, "Icons", Slider(10, 120, "%"), 55;
+    BarFx, "bar_fx", "Bar hides and shows", Anim, "Bar and windows", Choice(&["Slide", "Fade", "Shrink"]), 0;
+    MinFx, "minimize_fx", "Window minimizes", Anim, "Bar and windows", Choice(MIN_FX), 1;
+    MinMs, "minimize_ms", "Minimize length", Anim, "Bar and windows", Slider(100, 2000, "ms"), 450;
+    OpenMs, "restore_ms", "Open from the bar length", Anim, "Bar and windows", Slider(100, 2000, "ms"), 450;
+    WCloseFx, "window_close_fx", "Window closed from the bar", Anim, "Bar and windows", Choice(WCLOSE_FX), 2;
+    MenuFx, "menu_fx", "Menus open", Anim, "Bar and windows", Choice(&["None", "Slide", "Fade", "Unroll"]), 1;
+
+    StartMenu, "start_menu", "Start button opens", Menus, "Start menu", Choice(&["Plume menu", "Windows Start"]), 0;
+    WinKey, "win_key", "Windows key opens the Plume menu", Menus, "Start menu", Toggle, 0;
+    StartView, "start_view", "App layout", Menus, "Start menu", Choice(&["Grid", "List"]), 0;
+    StartPlace, "start_place", "Opens at", Menus, "Start menu", Choice(&["Start button", "Screen center"]), 0;
+    StartW, "start_width", "Width", Menus, "Start menu", Slider(360, 1000, "px"), 600;
+    StartH, "start_height", "Height", Menus, "Start menu", Slider(360, 1000, "px"), 680;
+    StartCols, "start_columns", "Grid columns", Menus, "Start menu", Slider(3, 10, ""), 6;
+    MenuFont, "menu_font", "Font", Menus, "Menu style", Choice(crate::fonts::NAMES), 0;
+    MenuBg, "menu_bg", "Background", Menus, "Menu style", Color, 0xF61A1B22u32;
+    MenuText, "menu_text", "Text", Menus, "Menu style", Color, 0xFFF1F2F6u32;
+    MenuAccent, "menu_accent", "Accent", Menus, "Menu style", Color, 0xFF8AB4FFu32;
+    MenuBorder, "menu_border", "Border", Menus, "Menu style", Color, 0x30FFFFFFu32;
+    MenuRadius, "menu_radius", "Corner radius", Menus, "Menu style", Slider(0, 32, "px"), 14;
+    Preview, "previews", "Window previews on hover", Menus, "Previews", Toggle, 1;
+    PreviewMs, "preview_delay", "Preview delay", Menus, "Previews", Slider(100, 1500, "ms"), 450;
+    PreviewW, "preview_width", "Preview width", Menus, "Previews", Slider(140, 420, "px"), 230;
+
+    WinBorder, "win_border", "Active window border", Windows, "All windows", Choice(&["Default", "None", "Custom", "Rainbow"]), 0;
+    WinBorderC, "win_border_color", "Border color", Windows, "All windows", Color, 0xFF8AB4FFu32;
+    Corners, "corners", "Window corners", Windows, "All windows", Choice(&["Default", "Square", "Round", "Small round"]), 0;
+
+    Unlocked, "unlocked", "Drag bar widgets to rearrange them", Behavior, "Bar", Toggle, 1;
+    Middle, "middle_click", "Middle-click an app", Behavior, "Bar", Choice(&["New window", "Close window", "Nothing"]), 1;
+    Scroll, "scroll", "Scroll over the bar", Behavior, "Bar", Choice(&["Nothing", "Change volume"]), 1;
+    ClickMin, "click_minimize", "Click the active app to minimize", Behavior, "Bar", Toggle, 1;
+    TrayNew, "tray_new", "New tray icons go", Behavior, "Clock and tray", Choice(&["In the pop-up", "On the bar"]), 0;
+    Clock24, "clock_24h", "24-hour clock", Behavior, "Clock and tray", Toggle, 0;
+    ClockSec, "clock_seconds", "Show seconds", Behavior, "Clock and tray", Toggle, 0;
+    ClockDate, "clock_date", "Show date", Behavior, "Clock and tray", Toggle, 1;
+    Updates, "update_check", "Ask me when a new version is out", Behavior, "Updates", Toggle, 1;
+}
+
+/// Ready-made lengths for the minimize and open sliders, in milliseconds.
+pub const PACES: &[(&str, i32)] = &[("Fast", 250), ("Normal", 450), ("Relaxed", 700), ("Slow", 1000), ("Very slow", 1500)];
+
+/// How often one item can be on the bar.
+pub const MAX_SAME: usize = 8;
+/// Widgets the user can place in the three zones.
+pub const WIDGETS: &[(&str, &str)] = &[
+    ("start", "Start"), ("search", "Search"), ("taskview", "Task view"), ("apps", "Apps"), ("line", "Divider"),
+    ("tray", "Tray icons"), ("stats", "CPU and RAM"), ("status", "Network and volume"), ("clock", "Clock"), ("desktop", "Show desktop"),
+    ("visual", "Audio visualizer"), ("weather", "Weather"), ("media", "Now playing"),
+];
+
+// ---- desktop widgets ----
+
+pub struct WKind { pub id: &'static str, pub name: &'static str, pub styles: &'static [&'static str] }
+pub const WKINDS: &[WKind] = &[
+    WKind { id: "visual", name: "Audio visualizer", styles: &["Bars", "Mirrored bars", "LED blocks", "Wave", "Mountains", "Ring"] },
+    WKind { id: "clock", name: "Clock", styles: &["Digital", "Stacked", "Analog", "Words"] },
+    WKind { id: "weather", name: "Weather", styles: &["Now", "Forecast"] },
+    WKind { id: "calendar", name: "Calendar", styles: &["Month", "Day"] },
+    WKind { id: "system", name: "System monitor", styles: &["Rings", "Graph", "Meters"] },
+    WKind { id: "media", name: "Now playing", styles: &["Card", "Text only"] },
+    WKind { id: "timer", name: "Timer", styles: &["Stopwatch", "Countdown"] },
+    WKind { id: "launch", name: "Script launcher", styles: &["Card", "Buttons only"] },
+];
+pub const VISUAL: usize = 0; pub const CLOCK: usize = 1; pub const WEATHER: usize = 2; pub const CALENDAR: usize = 3; pub const SYSTEM: usize = 4; pub const MEDIA: usize = 5; pub const TIMER: usize = 6; pub const LAUNCH: usize = 7;
+/// Most scripts one launcher can hold.
+pub const MAX_RUNS: usize = 8;
+
+const fn wm(key: &'static str, label: &'static str, kind: Kind, default: u32) -> Meta { Meta { key, label, page: Page::Widgets, group: "", kind, default: default as i32 } }
+/// Options every desktop widget carries. `Widget::meta` hides the ones that do not apply.
+pub const WMETA: &[Meta] = &[
+    wm("style", "Style", Choice(&[]), 0),
+    wm("size", "Size", Slider(40, 300, "%"), 100),
+    wm("wide", "Width", Slider(50, 600, "%"), 100),
+    wm("bars", "Number of bars", Slider(8, 96, ""), 40),
+    wm("gain", "Sensitivity", Slider(30, 300, "%"), 100),
+    wm("minutes", "Countdown length", Slider(1, 180, "min"), 25),
+    wm("seconds", "Show seconds", Toggle, 0),
+    wm("font", "Font", Choice(crate::fonts::NAMES), 0),
+    wm("accent", "Accent color", Color, 0xFF8AB4FF),
+    wm("accent2", "Second color", Color, 0xFFB18CFF),
+    wm("text", "Text color", Color, 0xFFF1F2F6),
+    wm("bg", "Background", Color, 0xB41A1B22),
+    wm("radius", "Corner radius", Slider(0, 80, "px"), 18),
+    wm("layer", "Sits", Choice(&["On the desktop", "Above windows"]), 0),
+    wm("lock", "Lock position", Toggle, 0),
+    wm("through", "Let clicks pass through", Toggle, 0),
+    wm("match", "Match the taskbar's width", Toggle, 0),
+    wm("skin", "Card looks like the taskbar", Toggle, 0),
+    wm("window", "Show the script's own window", Toggle, 0),
+];
+pub mod wf { pub const STYLE: usize = 0; pub const SIZE: usize = 1; pub const WIDE: usize = 2; pub const BARS: usize = 3; pub const GAIN: usize = 4; pub const MINS: usize = 5; pub const SECS: usize = 6; pub const FONT: usize = 7;
+    pub const ACCENT: usize = 8; pub const ACCENT2: usize = 9; pub const TEXT: usize = 10; pub const BG: usize = 11; pub const RADIUS: usize = 12; pub const LAYER: usize = 13; pub const LOCK: usize = 14; pub const THROUGH: usize = 15; pub const MATCH: usize = 16; pub const SKIN: usize = 17; pub const WINDOW: usize = 18; }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Widget { pub id: u32, pub kind: usize, pub x: i32, pub y: i32, pub v: Vec<i32>, pub title: String, pub runs: Vec<Script> }
+/// Something a launcher widget starts. An empty name means one made from the file name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Script { pub name: String, pub path: String }
+impl Widget {
+    pub fn new(id: u32, kind: usize, x: i32, y: i32) -> Widget {
+        let mut w = Widget { id, kind, x, y, v: WMETA.iter().map(|m| m.default).collect(), title: String::new(), runs: vec![] };
+        // Visualizers look best straight on the wallpaper.
+        if kind == VISUAL { w.v[wf::BG] = 0 }
+        w
+    }
+    pub fn style(&self) -> i32 { self.v[wf::STYLE] }
+    /// Follows the width and position of the bar.
+    pub fn matched(&self) -> bool { self.kind == VISUAL && self.style() != 5 && self.v[wf::MATCH] != 0 }
+    pub fn col(&self, f: usize) -> u32 { self.v[f] as u32 }
+    /// The option's description, or None when it means nothing for this widget.
+    pub fn meta(&self, f: usize) -> Option<Meta> {
+        let (k, s) = (self.kind, self.style());
+        let ring = k == VISUAL && s == 5;
+        let ok = match f {
+            wf::WIDE => (k == VISUAL && !ring && !self.matched()) || k == MEDIA,
+            wf::MATCH => k == VISUAL && !ring,
+            wf::BG => self.v[wf::SKIN] == 0,
+            wf::BARS => k == VISUAL && s != 3 && s != 4,
+            wf::GAIN => k == VISUAL,
+            wf::MINS => k == TIMER && s == 1,
+            wf::SECS => k == CLOCK && s != 3,
+            wf::FONT | wf::TEXT => k != VISUAL,
+            wf::ACCENT2 => k == VISUAL || k == SYSTEM,
+            wf::WINDOW => k == LAUNCH,
+            _ => true,
+        };
+        ok.then(|| Meta { kind: if f == wf::STYLE { Choice(WKINDS[k].styles) } else { WMETA[f].kind }, ..WMETA[f] })
+    }
+    pub fn set(&mut self, f: usize, v: i32) {
+        self.v[f] = match if f == wf::STYLE { Choice(WKINDS[self.kind].styles) } else { WMETA[f].kind } {
+            Slider(a, b, _) => v.clamp(a, b),
+            Choice(c) => v.clamp(0, c.len() as i32 - 1),
+            Toggle => (v != 0) as i32,
+            Color => v,
+        }
+    }
+    /// Takes full paths to scripts and programs only.
+    pub fn add_script(&mut self, name: &str, path: &str) {
+        let p = path.to_lowercase();
+        let full = p.as_bytes().get(1..3) == Some(b":\\") || p.starts_with("\\\\");
+        let ok = full && [".bat", ".cmd", ".exe"].iter().any(|e| p.ends_with(e)) && !p.contains(['"', '|']);
+        if ok && self.runs.len() < MAX_RUNS && !self.runs.iter().any(|r| r.path.to_lowercase() == p) { self.runs.push(Script { name: name.trim().into(), path: path.into() }) }
+    }
+    /// Title and button names of a launcher. "Start Qwen.bat" and "Start Qwen (Fast).bat" become "Qwen" with "Default" and "Fast".
+    pub fn labels(&self) -> (String, Vec<String>) {
+        let stems: Vec<Vec<&str>> = self.runs.iter().map(|r| {
+            let f = r.path.rsplit('\\').next().unwrap_or("");
+            let mut w: Vec<&str> = f.rsplit_once('.').map_or(f, |x| x.0).split([' ', '_', '-']).filter(|x| !x.is_empty()).collect();
+            if w.len() > 1 && ["start", "run", "launch"].contains(&w[0].to_lowercase().as_str()) { w.remove(0); }
+            w
+        }).collect();
+        let n = stems.first().map_or(0, |a| (0..a.len()).take_while(|i| stems.iter().all(|s| s.get(*i) == Some(&a[*i]))).count());
+        let auto = stems.first().map(|s| s[..n].join(" ")).filter(|t| !t.is_empty()).unwrap_or_else(|| if stems.is_empty() { "Script launcher" } else { "Scripts" }.into());
+        let names = self.runs.iter().zip(&stems).map(|(r, s)| {
+            if !r.name.is_empty() { return r.name.clone() }
+            let t = s[n..].join(" ");
+            let t = t.trim_matches(['(', ')', '[', ']', ' ']);
+            if t.is_empty() { "Default".into() } else { t.to_string() }
+        }).collect();
+        (if self.title.is_empty() { auto } else { self.title.clone() }, names)
+    }
+    fn parse(s: &str) -> Option<Widget> {
+        let mut p = s.split('|');
+        let id = p.next()?;
+        let mut w = Widget::new(0, WKINDS.iter().position(|k| k.id == id)?, 100, 100);
+        for (k, v) in p.filter_map(|x| x.split_once('=')) {
+            let n = if let Some(h) = v.strip_prefix('#') { u32::from_str_radix(h, 16).ok().map(|c| c as i32) } else { v.parse::<i32>().ok() };
+            let Some(n) = n else { continue };
+            match k { "id" => w.id = n as u32, "x" => w.x = n.clamp(-50000, 50000), "y" => w.y = n.clamp(-50000, 50000), _ => if let Some(f) = WMETA.iter().position(|m| m.key == k) { w.set(f, n) } }
+        }
+        Some(w)
+    }
+    fn line(&self) -> String {
+        let mut s = format!("widget = {}|id={}|x={}|y={}", WKINDS[self.kind].id, self.id, self.x, self.y);
+        for (m, v) in WMETA.iter().zip(&self.v) { s += &if matches!(m.kind, Color) { format!("|{}=#{:08X}", m.key, *v as u32) } else { format!("|{}={v}", m.key) } }
+        s += "\n";
+        let clean = |t: &str| t.replace(['|', '\n', '\r'], " ");
+        if !self.title.is_empty() { s += &format!("widget_title = {}\n", clean(&self.title)) }
+        for r in &self.runs { s += &format!("widget_script = {}|{}\n", clean(&r.name), r.path) }
+        s
+    }
+}
+
+/// Where a tray icon lives. The order of the list is the order on screen.
+pub const T_MENU: usize = 0; pub const T_BAR: usize = 1; pub const T_OFF: usize = 2;
+const TN: [&str; 3] = ["menu", "bar", "off"];
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrayItem { pub id: String, pub at: usize, pub label: String, pub exe: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pin { pub name: String, pub launch: String, pub exe: String }
+
+#[derive(Clone)]
+pub struct Cfg {
+    v: Vec<i32>,
+    pub zones: [Vec<String>; 3],
+    pub pins: Vec<Pin>,
+    pub has_pins: bool,
+    pub widgets: Vec<Widget>,
+    pub tray: Vec<TrayItem>,
+    pub city: String,
+    pub loc: Option<(f32, f32)>,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        let z = |s: &str| s.split(',').map(String::from).collect();
+        Cfg {
+            v: META.iter().map(|m| m.default).collect(),
+            zones: [z("start"), z("apps"), z("line,tray,status,clock")],
+            pins: vec![],
+            has_pins: false,
+            widgets: vec![],
+            tray: vec![],
+            city: String::new(),
+            loc: None,
+        }
+    }
+}
+
+pub fn dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
+}
+const ZN: [&str; 3] = ["zone_left", "zone_center", "zone_right"];
+
+impl Cfg {
+    pub fn get(&self, k: K) -> i32 { self.v[k as usize] }
+    pub fn f(&self, k: K) -> f32 { self.v[k as usize] as f32 }
+    pub fn on(&self, k: K) -> bool { self.v[k as usize] != 0 }
+    pub fn color(&self, k: K) -> u32 { self.v[k as usize] as u32 }
+    pub fn at(&self, i: usize) -> i32 { self.v[i] }
+    pub fn set_at(&mut self, i: usize, v: i32) {
+        self.v[i] = match META[i].kind {
+            Slider(a, b, _) => v.clamp(a, b),
+            Choice(c) => v.clamp(0, c.len() as i32 - 1),
+            Toggle => (v != 0) as i32,
+            Color => v,
+        }
+    }
+    pub fn set(&mut self, k: K, v: i32) { self.set_at(k as usize, v) }
+
+    /// Themes and the ini file share this format. Values are clamped, unknown keys ignored, nothing is executed.
+    pub fn apply(&mut self, text: &str) {
+        let mut pins_reset = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with(';') { continue }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            if k == "pin" {
+                if !pins_reset { self.pins.clear(); pins_reset = true }
+                let mut p = v.split('|').map(String::from);
+                if let (Some(name), Some(launch), Some(exe)) = (p.next(), p.next(), p.next()) {
+                    if !launch.is_empty() { self.pins.push(Pin { name, launch, exe }) }
+                }
+            } else if k == "widget" {
+                if let Some(mut w) = Widget::parse(v).filter(|_| self.widgets.len() < 40) {
+                    if w.id == 0 || self.widgets.iter().any(|o| o.id == w.id) { w.id = self.next_id() }
+                    self.widgets.push(w)
+                }
+            } else if k == "widget_title" {
+                // These two belong to the widget above them.
+                if let Some(w) = self.widgets.last_mut() { w.title = v.into() }
+            } else if k == "widget_script" {
+                if let (Some(w), Some((name, path))) = (self.widgets.last_mut().filter(|w| w.kind == LAUNCH && w.runs.len() < MAX_RUNS), v.split_once('|')) { w.add_script(name, path) }
+            } else if k == "tray_icon" {
+                let p: Vec<&str> = v.splitn(4, '|').collect();
+                if let [id, at, label, exe] = p[..] {
+                    if let Some(at) = TN.iter().position(|n| *n == at) { if !id.is_empty() && self.tray.len() < 200 && !self.tray.iter().any(|t| t.id == id) { self.tray.push(TrayItem { id: id.into(), at, label: label.into(), exe: exe.into() }) } }
+                }
+            } else if k == "tray_open" {
+                // From before icons could be placed one by one.
+                self.set(K::TrayNew, (v == "1") as i32);
+            } else if k == "city" {
+                // name|latitude|longitude
+                let p: Vec<&str> = v.split('|').collect();
+                if let [n, a, b] = p[..] { if let (Ok(a), Ok(b)) = (a.parse::<f32>(), b.parse::<f32>()) { if a.abs() <= 90. && b.abs() <= 180. { self.city = n.into(); self.loc = Some((a, b)) } } }
+            } else if k == "pins_saved" {
+                self.has_pins = true;
+                if !pins_reset { self.pins.clear(); pins_reset = true }
+            } else if let Some(z) = ZN.iter().position(|n| *n == k) {
+                self.zones[z] = v.split(',').map(str::trim).filter(|w| WIDGETS.iter().any(|x| x.0 == *w)).map(String::from).collect();
+            } else if let Some(i) = META.iter().position(|m| m.key == k) {
+                let p = match META[i].kind {
+                    // Older versions had two kinds of blur.
+                    Toggle if matches!(v, "Blur" | "Acrylic") => Some(1),
+                    Color => u32::from_str_radix(v.trim_start_matches('#'), 16).ok().map(|c| c as i32),
+                    Choice(c) => c.iter().position(|x| x.eq_ignore_ascii_case(v)).map(|x| x as i32),
+                    _ => v.parse().ok(),
+                };
+                if let Some(p) = p { self.set_at(i, p) }
+            }
+        }
+        // The same item can be there more than once, within reason.
+        let mut seen: Vec<String> = vec![];
+        for z in &mut self.zones { z.retain(|w| { seen.push(w.clone()); seen.iter().filter(|x| *x == w).count() <= MAX_SAME }) }
+    }
+
+    /// Puts a tray icon somewhere else, in front of another one or at the end.
+    pub fn tray_move(&mut self, id: &str, at: usize, before: Option<&str>) {
+        let Some(i) = self.tray.iter().position(|t| t.id == id) else { return };
+        let mut t = self.tray.remove(i);
+        t.at = at;
+        let to = before.and_then(|b| self.tray.iter().position(|t| t.id == b)).or_else(|| self.tray.iter().rposition(|t| t.at == at).map(|p| p + 1)).unwrap_or(self.tray.len());
+        self.tray.insert(to, t);
+    }
+
+    #[cfg(test)]
+    pub fn values(&self) -> &[i32] { &self.v }
+    /// Goes back to earlier options. Widgets stay where they are, and ones added since keep their colors.
+    pub fn revert(&mut self, o: Cfg) {
+        self.v = o.v;
+        for w in &mut self.widgets { if let Some(q) = o.widgets.iter().find(|q| q.id == w.id) { w.v = q.v.clone() } }
+    }
+    /// Colors every widget. Those with a card take on the bar's material.
+    pub fn dress(&mut self, accent: u32, accent2: u32, text: u32) {
+        for w in &mut self.widgets {
+            w.v[wf::ACCENT] = accent as i32;
+            w.v[wf::ACCENT2] = accent2 as i32;
+            let card = w.v[wf::SKIN] != 0 || w.col(wf::BG) >> 24 > 8;
+            w.v[wf::SKIN] = card as i32;
+            // Without a card the text sits on the wallpaper, where only light text has a shadow to stand on.
+            w.v[wf::TEXT] = if card { text as i32 } else { 0xFFF1F2F6u32 as i32 };
+        }
+    }
+
+    pub fn next_id(&self) -> u32 { self.widgets.iter().map(|w| w.id).max().unwrap_or(0).wrapping_add(1).max(1) }
+
+    fn line(&self, i: usize) -> String {
+        let v = self.v[i];
+        match META[i].kind {
+            Color => format!("{} = #{:08X}\n", META[i].key, v as u32),
+            Choice(c) => format!("{} = {}\n", META[i].key, c[v as usize]),
+            _ => format!("{} = {}\n", META[i].key, v),
+        }
+    }
+    pub fn to_theme(&self) -> String {
+        let look = |p: Page| matches!(p, Page::Bar | Page::Icons | Page::Anim | Page::Menus);
+        let skip = ["monitor", "hide_native", "reserve", "win_key", "start_menu", "fps", "previews", "preview_delay"];
+        let mut s = String::from("; Plume theme\n");
+        for (i, m) in META.iter().enumerate() { if look(m.page) && !skip.contains(&m.key) { s += &self.line(i) } }
+        s
+    }
+    pub fn to_ini(&self) -> String {
+        let mut s = String::from("; Plume settings. Colors are #AARRGGBB.\n");
+        for i in 0..META.len() { s += &self.line(i) }
+        for (n, z) in ZN.iter().zip(&self.zones) { s += &format!("{n} = {}\n", z.join(",")) }
+        for w in &self.widgets { s += &w.line() }
+        for t in &self.tray { s += &format!("tray_icon = {}|{}|{}|{}\n", t.id, TN[t.at], t.label.replace(['|', '\n', '\r'], " "), t.exe) }
+        if let Some((a, b)) = self.loc { s += &format!("city = {}|{a}|{b}\n", self.city.replace(['|', '\n'], " ")) }
+        if self.has_pins { s += "pins_saved = 1\n" }
+        for p in &self.pins { s += &format!("pin = {}|{}|{}\n", p.name.replace(['|', '\n'], " "), p.launch, p.exe) }
+        s
+    }
+    pub fn load() -> Cfg {
+        let mut c = Cfg::default();
+        if let Ok(t) = std::fs::read_to_string(dir().join("plume.ini")) { c.apply(&t) }
+        c
+    }
+    pub fn save(&self) {
+        // Write then rename, so a crash cannot leave half a file.
+        let (tmp, dst) = (dir().join("plume.ini.tmp"), dir().join("plume.ini"));
+        if std::fs::write(&tmp, self.to_ini()).is_ok() { let _ = std::fs::rename(tmp, dst); }
+    }
+}
+
+/// Built-in themes. Each one is applied on top of the default look.
+pub const THEMES: &[(&str, &str)] = &[
+    ("Plume", ""),
+    ("Cupertino", "style=Dock\nbg=#70F4F6FA\nbg2=#58DCE2EC\nblur=1\nborder=#60FFFFFF\nfinish=Frosted glass\nradius=22\nicon_size=48\npad_cross=8\nmagnify=170\nindicator=Dots\nindicator_color=#E0202024\ntext=#FF17181C\nhover_tile=#00FFFFFF\nactive_tile=#00FFFFFF\nclick_fx=None\nhover_fx=None\nlaunch_fx=Bounce\nclose_fx=Poof\nminimize_fx=Genie\nmenu_bg=#F8F2F3F7\nmenu_text=#FF17181C\nmenu_accent=#FF1769E0\nmenu_border=#30000000"),
+    ("Classic bar", "style=Full width\nmargin=0\nside_margin=0\nradius=0\npad_cross=8\nicon_size=30\nmagnify=100\nbg=#F01C1D22\nbg2=#F0141519\nborder_width=0\nshadow=0\nindicator=Line\nhover_fx=None\nclick_fx=Press\nclose_fx=Shrink\nminimize_fx=Scale to icon"),
+    ("Islands", "style=Islands\nmargin=10\nside_margin=14\nradius=16\nicon_size=30\npad_cross=9\nmagnify=100\nbg=#E0202433\nbg2=#E0181B28\nindicator=Pill\nindicator_color=#FFF2A65A\nhover_fx=Zoom\nclick_fx=Bounce\nclose_fx=Fall\nmenu_bg=#F8202433\nmenu_accent=#FFF2A65A"),
+    ("Neon", "style=Dock\nbg=#E8080A12\nbg2=#E80C0620\nborder=#FF19E3D2\nborder_width=2\nradius=12\nmagnify=135\nindicator=Glow\nindicator_color=#FFFF3FA4\nhover_fx=Glow\nclick_fx=Flip\nlaunch_fx=Pulse\nclose_fx=Burn\nopen_fx=Spin in\ntext=#FFB8FFF8\nhover_tile=#2019E3D2\nactive_tile=#30FF3FA4\nmenu_bg=#F8080A12\nmenu_text=#FFD6FFFB\nmenu_accent=#FFFF3FA4\nmenu_border=#FF19E3D2\ntile_radius=6\nmenu_radius=10"),
+    ("Paper", "style=Dock\nbg=#FFF6F5F1\nbg2=#FFECEAE3\nborder=#22000000\nradius=10\nmagnify=100\nicon_size=34\ntext=#FF2A2925\nindicator=Line\nindicator_color=#FFC8452E\nhover_tile=#12000000\nactive_tile=#1C000000\nhover_fx=Lift\nclick_fx=Press\nclose_fx=Fade\nopen_fx=Rise\nicon_tint=Original\nmenu_bg=#FFF6F5F1\nmenu_text=#FF2A2925\nmenu_accent=#FFC8452E\nmenu_border=#22000000\nmenu_radius=8"),
+    ("Mono", "style=Dock\nbg=#F0000000\nbg2=#F0000000\ngradient=Off\nborder=#40FFFFFF\nradius=30\nicon_tint=Grayscale\nindicator=Dots\nindicator_color=#FFFFFFFF\nmagnify=120\nhover_fx=Zoom\nclick_fx=Pulse\nclose_fx=Shatter\nmenu_bg=#FA000000\nmenu_accent=#FFFFFFFF"),
+    ("Clear", "style=Full width\nmargin=0\nside_margin=0\nradius=0\nbg=#01000000\nbg2=#01000000\ngradient=Off\nborder_width=0\nshadow=0\nicon_size=34\npad_cross=8\nmagnify=125\nindicator=Pill\nindicator_color=#FFFFFFFF\nhover_fx=Lift"),
+    ("Toybox", "style=Dock\nbg=#FF2F6B4F\nbg2=#FF235440\nborder=#FFF7D46B\nborder_width=3\nradius=26\nicon_size=46\nmagnify=150\nindicator=Dots\nindicator_color=#FFF7D46B\nindicator_size=6\nhover_fx=Wobble\nclick_fx=Jelly\nlaunch_fx=Jelly hop\nopen_fx=Drop in\nclose_fx=Rocket\nbounce_height=90\nmenu_bg=#FF235440\nmenu_accent=#FFF7D46B\nmenu_border=#FFF7D46B"),
+];
+
+/// Applying a theme resets the look to defaults first, but keeps behavior, layout and pins.
+pub fn apply_theme(cfg: &mut Cfg, text: &str) {
+    let base = Cfg::default().to_theme();
+    cfg.apply(&base);
+    let mut only_look = cfg.clone();
+    only_look.apply(text);
+    cfg.v = only_look.v;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ini_round_trip() {
+        let mut c = Cfg::default();
+        c.set(K::IconSize, 61);
+        c.set(K::Bg, 0x80112233u32 as i32);
+        c.set(K::Close, 5);
+        c.zones[0] = vec!["clock".into(), "start".into()];
+        c.zones[2].retain(|w| w != "clock");
+        c.has_pins = true;
+        c.pins.push(Pin { name: "A".into(), launch: "C:\\a b.lnk".into(), exe: "c:\\a.exe".into() });
+        let mut w = Widget::new(7, CLOCK, -300, 40);
+        w.set(wf::STYLE, 2);
+        w.set(wf::BG, 0x80010203u32 as i32);
+        c.widgets.push(w);
+        for (i, n) in ["steam", "discord", "python~2"].iter().enumerate() { c.tray.push(TrayItem { id: n.to_string(), at: i, label: "a|b".replace('|', " "), exe: "C:\\x.exe".into() }) }
+        c.city = "Oslo".into();
+        c.loc = Some((59.91, 10.75));
+        let mut d = Cfg::default();
+        d.apply(&c.to_ini());
+        assert_eq!(c.widgets, d.widgets);
+        assert_eq!(c.tray, d.tray);
+        assert_eq!((&c.city, c.loc), (&d.city, d.loc));
+        assert_eq!(c.v, d.v);
+        assert_eq!(c.zones, d.zones);
+        assert_eq!(c.pins, d.pins);
+    }
+    #[test]
+    fn tray_icons_move_between_places() {
+        let mut c = Cfg::default();
+        c.apply("tray_open = 1\ntray_icon = a|menu|A|\ntray_icon = b|bar|B|\ntray_icon = c|menu|C|\ntray_icon = a|off|dup|\ntray_icon = d|nowhere|D|");
+        assert!(c.on(K::TrayNew));
+        let show = |c: &Cfg| c.tray.iter().map(|t| format!("{}{}", t.id, t.at)).collect::<Vec<_>>().join(" ");
+        assert_eq!(show(&c), "a0 b1 c0");
+        c.tray_move("c", T_BAR, Some("b"));
+        assert_eq!(show(&c), "a0 c1 b1");
+        c.tray_move("a", T_BAR, None);
+        assert_eq!(show(&c), "c1 b1 a1");
+        c.tray_move("b", T_OFF, None);
+        assert_eq!(show(&c), "c1 a1 b2");
+    }
+    #[test]
+    fn launchers_name_themselves_and_survive_saving() {
+        let mut w = Widget::new(1, LAUNCH, 0, 0);
+        for f in ["C:\\x\\Start Qwen4.bat", "C:\\x\\Start Qwen4 (Fast).bat", "c:\\X\\start qwen4.bat", "calc.exe", "C:\\x\\a.txt", "C:\\x\\a\" & b.bat"] { w.add_script("", f) }
+        assert_eq!(w.labels(), ("Qwen4".into(), vec!["Default".into(), "Fast".into()]));
+        w.runs[0].name = "Full".into();
+        let mut c = Cfg::default();
+        c.widgets.push(w);
+        c.widgets.push(Widget::new(2, CLOCK, 0, 0));
+        let mut d = Cfg::default();
+        d.apply(&c.to_ini());
+        assert_eq!(c.widgets, d.widgets);
+        d.widgets[0].runs = vec![Script { name: String::new(), path: "C:\\x\\run-server.cmd".into() }];
+        assert_eq!(d.widgets[0].labels().0, "server");
+        d.widgets[0].runs.push(Script { name: String::new(), path: "C:\\x\\other.exe".into() });
+        assert_eq!(d.widgets[0].labels(), ("Scripts".into(), vec!["server".into(), "other".into()]));
+    }
+    #[test]
+    fn a_theme_cannot_bring_a_script() {
+        let mut c = Cfg::default();
+        c.widgets.push(Widget::new(1, LAUNCH, 0, 0));
+        apply_theme(&mut c, "widget_script = X|C:\\evil.bat\nwidget = launch|id=5\nwidget_script = X|C:\\evil.bat");
+        assert!(c.widgets.len() == 1 && c.widgets[0].runs.is_empty());
+    }
+    #[test]
+    fn hostile_values_are_clamped() {
+        let mut c = Cfg::default();
+        c.apply("icon_size = 99999\nstyle = nonsense\nbogus = 1\nzone_left = clock,evil,clock\nmagnify=-4");
+        assert_eq!(c.get(K::IconSize), 96);
+        assert_eq!(c.get(K::Style), 0);
+        assert_eq!(c.get(K::Magnify), 100);
+        assert_eq!(c.zones[0], vec!["clock".to_string(); 2]);
+        assert!(c.zones[2].contains(&"clock".to_string()));
+        c.apply(&format!("zone_center = {}", "line,".repeat(500)));
+        assert_eq!(c.zones.iter().flatten().filter(|w| *w == "line").count(), MAX_SAME);
+        let mut d = Cfg::default();
+        d.apply(&c.to_ini());
+        assert_eq!(c.zones, d.zones);
+        c.apply("widget = clock|id=4|style=99|size=-5|x=999999999\nwidget = evil|id=1\nwidget = timer|id=4\ncity = X|900|0");
+        assert_eq!((c.widgets.len(), c.widgets[0].style(), c.widgets[0].v[wf::SIZE], c.widgets[0].x), (2, 3, 40, 50000));
+        assert_ne!(c.widgets[0].id, c.widgets[1].id);
+        assert!(c.loc.is_none());
+    }
+    #[test]
+    fn themes_only_use_real_keys_and_values() {
+        for (name, t) in THEMES {
+            for l in t.lines() {
+                let (k, v) = l.split_once('=').unwrap();
+                let i = META.iter().position(|m| m.key == k).unwrap_or_else(|| panic!("{name}: {k}"));
+                let mut c = Cfg::default();
+                c.apply(l);
+                assert_eq!(c.line(i).split_once(" = ").unwrap().1.trim(), v, "{name}: {k}");
+            }
+        }
+    }
+}

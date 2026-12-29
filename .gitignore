@@ -1,0 +1,12 @@
+target/
+/Plume.exe
+/plume.ini
+/pins/
+/native.state
+/plume.log
+/Plume-Setup.exe
+/Plume.old.exe
+/Plume.new
+/themes/
+/plume.ini.tmp
+/update.state

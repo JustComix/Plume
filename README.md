@@ -1,0 +1,119 @@
+# Plume
+
+A lightweight taskbar, dock and Start menu for Windows 11, written in Rust.
+
+## Download
+
+Get `Plume-Setup.exe` from the [latest release](https://github.com/JustComix/Plume/releases/latest) and run it. Windows 11 may say that the publisher is unknown, because the file is not signed: pick More info > Run anyway.
+
+## Updates
+
+- When a new version is out, Plume asks whether you want it: Update now, Not now, or Skip this version. It never updates without asking.
+- It looks shortly after it starts and once in a while after that. Settings > Behavior > Updates has the switch, and a button to look right now.
+- Only the program is replaced. Settings, themes, pinned apps and widgets are separate files and stay as they are.
+- The download is checked against the SHA-256 that GitHub lists for it. If the new version does not start, the old one comes back.
+- Versions before 0.5.0 cannot update themselves. Run the new setup file once over the old version; your settings stay.
+
+## Basics
+
+- **Start:** run `Plume.exe`. Run it again, or right-click the bar, to open settings.
+- **Quit:** right-click an empty part of the bar > Quit Plume. The Windows taskbar comes back.
+- **If Plume is force-closed** the Windows taskbar stays hidden. Start Plume again or run `Restore Windows taskbar.cmd`.
+- **Files:** `plume.ini` holds settings, `themes\*.txt` holds saved themes, `pins\` holds shortcut copies. All sit beside the exe.
+
+## Sharing
+
+Run `Make setup.cmd` to build `Plume-Setup.exe`, a single file to give to someone else. It installs for their account under `%LOCALAPPDATA%\Programs\Plume`, adds Start menu entries, and can be removed in Windows Settings > Apps. It contains none of your settings.
+
+## Layout and fonts
+
+- Settings > Layout has every item of the bar. Drag them between the sections, and add the same item more than once, up to 8 times, such as extra dividers or a second clock. Right-clicking an item on the bar also adds a divider after it or removes it.
+- Settings > Icons > Indicator > "Move closer to the app" brings the glow, dot or line of open apps closer to their icons.
+- 51 fonts are built in, next to the ones that come with Windows. The bar, the menus and each widget can use a different one.
+- Type anywhere in the settings window to find a setting. Point at a changed setting and click its arrow to set it back.
+
+## Full screen
+
+The bar steps aside while a game, a video or a browser fills its screen, and comes back when you switch to another app, also when that app sits on top of the game.
+
+## Widgets
+
+Settings > Widgets adds audio visualizers, clocks, weather, calendars, a system monitor, now playing, timers and script launchers to the desktop. Settings > Layout puts a small visualizer, weather or now playing on the bar.
+
+Widgets snap to a grid, the taskbar, the screen and each other while you drag them. Hold Shift to move freely. Right-click a widget and pick "Line up", or open it in Settings > Widgets, to align it exactly. A visualizer can match the taskbar's width and follows it as the bar grows or shrinks.
+
+- Drag to move, right-click for options, Ctrl + scroll to resize.
+- Visualizers pause during silence and when a window covers them.
+- Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0, free for non-commercial use).
+
+## Looks
+
+Settings > Themes has looks (glass, macOS, Linux, Windows, materials, color schemes) that change only colors and materials on the bar, menus and widgets. Full themes below them also change shape, size and animations. Pick a material yourself under Bar > Color. A widget follows the bar while "Card looks like the taskbar" is on.
+
+## End task
+
+Right-click an app on the bar and pick End task to stop it at once. Unsaved work is lost. It is not offered for File Explorer, which also runs the desktop.
+
+### Script launcher
+
+Gives each `.bat`, `.cmd` or `.exe` you add a button that starts and stops it, with its state and running time. Only one script per widget runs at a time. It shows "Starting" until the script's local server answers, and it also recognizes scripts you started by hand. Stopping ends the script and everything it started. Scripts keep running when Plume closes. Themes cannot add scripts.
+
+## Pinned apps after updates
+
+Updates sometimes move or rename an app's program. Plume pins Store apps by their lasting id and other apps through their Start menu shortcut, which installers keep up to date. If a pin still points nowhere, Plume looks for the app in its next version folder, the Start menu and its old folder. It checks every 30 seconds while running. An app that was uninstalled keeps its pin until you unpin it.
+
+## Starting at sign-in
+
+The switch is in Settings > Behavior. It uses a sign-in task named Plume in Task Scheduler, because Windows holds ordinary startup apps back until the desktop has settled.
+
+## Tray icons
+
+Icons live on the bar, in the pop-up behind the arrow, or nowhere. Drag them between the bar and the pop-up, or use Settings > Layout > Tray icons.
+
+## Design
+
+- No code is injected into Explorer or other apps. Themes are plain text option values.
+- A script launcher asks the script's own port on this computer (127.0.0.1) whether it is ready. Nothing leaves the computer.
+- The only internet requests, all over HTTPS, are:
+  - Weather: a city search in settings, and a forecast every 30 minutes while weather is in use. Both go to Open-Meteo.com.
+  - Updates: a question to GitHub for the latest version, and the download if you say yes. It sends nothing about you or your settings, and can be turned off.
+- Visualizers analyse the PC's sound output in memory. Nothing is recorded, and the microphone is never opened.
+- Drawing is done on the CPU. The process sleeps while nothing moves.
+- Settings run as a separate process, so they use no memory once closed.
+- Window minimize effects use live DWM thumbnails, which the compositor scales on the GPU.
+
+## Build
+
+    cargo test
+    cargo build --release
+
+To publish a version: raise `version` in `Cargo.toml`, run `Make setup.cmd`, and make a GitHub release tagged `v` plus that version with `Plume-Setup.exe` attached. Plume finds it by itself.
+
+`--features test-input` lets a script simulate hovering without moving the pointer.
+
+| File | Role |
+|---|---|
+| `settings.rs` | The option table that drives defaults, the ini file, themes and the settings window |
+| `app.rs` | The bar: apps, layout, input, drawing |
+| `anim.rs` | Icon effects |
+| `ghost.rs` | Window minimize and close effects |
+| `menus.rs` | Menus, tooltips, Start menu, previews |
+| `widgets.rs` | Desktop widgets: drawing and windows |
+| `audio.rs` | Sound capture and spectrum |
+| `online.rs` | Weather and now playing |
+| `tray.rs` | Tray icons |
+| `run.rs` | Starts, stops and watches the scripts of launcher widgets |
+| `pkg.rs` | Repairs pins after an app update moves the app |
+| `setup.rs` | Installing, uninstalling and starting at sign-in |
+| `update.rs` | Finds, asks about, downloads, checks and installs new versions |
+| `fonts.rs` | The list of fonts and loading the built-in ones |
+| `skin.rs` | Materials and the built-in looks |
+| `glass.rs` | Blurred glass behind the bar and widgets |
+| `stage.rs` | Draws the genie on the graphics card through DirectComposition |
+| `wins.rs` | Window list, window styling, hiding and restoring the Windows taskbar |
+| `ui.rs` | Settings window |
+| `canvas.rs`, `win.rs`, `com.rs` | Renderer, Win32 plumbing, COM calls |
+
+## Fonts
+
+The built-in fonts come from [Google Fonts](https://github.com/google/fonts), unchanged, under the SIL Open Font License 1.1 or the Apache License 2.0. Each font's license is beside it in `assets/fonts`, and Settings > Behavior > Font licenses shows them all.
