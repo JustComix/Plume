@@ -47,7 +47,7 @@ fn main() {
     let p: Vec<u32> = ver.split('.').map(|x| x.parse().unwrap()).collect();
     let (hi, lo) = (p[0] << 16 | p[1], p[2] << 16);
     let fixed: Vec<u8> = [0xFEEF04BD, 0x10000, hi, lo, hi, lo, 0x3F, 0, 0x40004, 1, 0, 0, 0].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
-    let text: Vec<Vec<u8>> = [("FileDescription", "Plume"), ("ProductName", "Plume"), ("FileVersion", &ver), ("ProductVersion", &ver)].iter().map(|(k, v)| block(k, true, &u16s(v), &[])).collect();
+    let text: Vec<Vec<u8>> = [("CompanyName", "JustComix"), ("FileDescription", "Plume"), ("FileVersion", &ver), ("InternalName", "Plume"), ("LegalCopyright", "Copyright (c) 2026 JustComix"), ("OriginalFilename", "Plume.exe"), ("ProductName", "Plume"), ("ProductVersion", &ver)].iter().map(|(k, v)| block(k, true, &u16s(v), &[])).collect();
     let v = block("VS_VERSION_INFO", false, &fixed, &[
         block("StringFileInfo", true, &[], &[block("040904b0", true, &[], &text)]),
         block("VarFileInfo", true, &[], &[block("Translation", false, &[9, 4, 0xB0, 4], &[])]),
